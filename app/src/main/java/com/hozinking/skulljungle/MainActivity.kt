@@ -24,8 +24,8 @@ import kotlin.math.abs
  * Fullscreen immersive, no system bars. Tour mode orbits the scene
  * automatically. The record button exports one 12 s loop as an MP4
  * (MediaRecorder surface fed by the renderer — no readback).
- * Target FPS 60/90/120 requests the matching display mode; if the
- * frame time blows the budget the renderer drops quality one notch.
+ * Target FPS 60/90/120 requests the matching display mode. Quality
+ * and target FPS are manual-only: the app never changes them by itself.
  *
  * The UI is deliberately minimal: a splash, an FPS counter, play/pause,
  * a morph-speed slider, quality + target-FPS selectors, tour and record.
@@ -87,16 +87,6 @@ class MainActivity : Activity() {
             onFade = { alpha ->
                 uiHandler.post { fadeView.alpha = alpha }
             },
-            onAutoQuality = { q ->
-                uiHandler.post {
-                    refreshQualityButtons()
-                    Toast.makeText(
-                        this,
-                        getString(R.string.auto_quality, qualityName(q)),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
             onRecordEvent = { event ->
                 uiHandler.post { handleRecordEvent(event) }
             }
@@ -132,7 +122,6 @@ class MainActivity : Activity() {
                 else -> 60
             }
             renderer.targetFps = next
-            renderer.resetAutoQuality()
             applyDisplayMode(next)
             syncFpsTargetButton()
         }
@@ -262,7 +251,7 @@ class MainActivity : Activity() {
             high to JungleRenderer.Quality.HIGH
         )
         for ((b, q) in qualityButtons) {
-            b.setOnClickListener { renderer.quality = q; renderer.resetAutoQuality(); refreshQualityButtons() }
+            b.setOnClickListener { renderer.quality = q; refreshQualityButtons() }
         }
         refreshQualityButtons()
     }
@@ -272,12 +261,6 @@ class MainActivity : Activity() {
             val selected = renderer.quality == q
             b.setBackgroundColor(if (selected) 0xFF2E7D32.toInt() else 0xFF333333.toInt())
         }
-    }
-
-    private fun qualityName(q: JungleRenderer.Quality): String = when (q) {
-        JungleRenderer.Quality.LOW -> getString(R.string.quality_low)
-        JungleRenderer.Quality.MEDIUM -> getString(R.string.quality_med)
-        JungleRenderer.Quality.HIGH -> getString(R.string.quality_high)
     }
 
     private fun syncPlayButton() {

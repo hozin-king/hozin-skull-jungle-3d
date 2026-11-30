@@ -101,6 +101,12 @@ out vec4 fragColor;
 float hash(vec2 p) {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
 }
+float riverDist(vec2 p) {
+    float rx = 300.0 + 80.0 * sin(p.y * 0.004 + 0.5);
+    float dRiver = abs(p.x - rx);
+    float dLake = length(p - vec2(280.0, -260.0)) - 55.0;
+    return min(dRiver, dLake);
+}
 void main() {
     // Greybox checker, 2 m cells.
     vec2 cell = floor(vWorld.xz / 2.0);
@@ -111,6 +117,11 @@ void main() {
     vec3 grass = mix(vec3(0.13, 0.34, 0.10), vec3(0.23, 0.48, 0.14), h);
     grass *= 0.85 + 0.30 * clamp(vWorld.y * 0.25 + 0.5, 0.0, 1.0);
     vec3 base = mix(grey, grass, uMorph);
+    // Sandy banks near the river and lake (jungle phase only).
+    float rd = riverDist(vWorld.xz);
+    float sand = smoothstep(18.0, 8.0, rd) * uMorph;
+    vec3 sandCol = mix(vec3(0.55, 0.45, 0.30), vec3(0.42, 0.34, 0.22), smoothstep(6.0, 2.0, rd));
+    base = mix(base, sandCol, sand);
     vec3 col = base * vLight;
     float f = 1.0 - exp(-uFogDensity * uFogDensity * vDist * vDist);
     fragColor = vec4(mix(col, uFogColor, clamp(f, 0.0, 1.0)), 1.0);
@@ -154,6 +165,57 @@ void main() {
     float s = max(dot(d, normalize(uSunDir)), 0.0);
     col += uSunColor * (pow(s, 90.0) * 0.9 + pow(s, 8.0) * 0.18);
     fragColor = vec4(col, 1.0);
+}
+"""
+
+    // ---- Water: animated flow stripes + sparkle + fresnel, semi-transparent.
+    // No real reflections — a cheap scrolling pattern + sun glint instead.
+    private const val WATER_VERT = """#version 300 es
+uniform mat4 uMVP;
+uniform mat4 uModel;
+uniform vec3 uCamPos;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aColor;
+out vec3 vWorld;
+out vec3 vColor;
+out float vDist;
+void main() {
+    vec4 wp = uModel * vec4(aPos, 1.0);
+    vWorld = wp.xyz;
+    vColor = aColor;
+    vDist = distance(wp.xyz, uCamPos);
+    gl_Position = uMVP * wp;
+}
+"""
+
+    private const val WATER_FRAG = """#version 300 es
+precision mediump float;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+in vec3 vWorld;
+in vec3 vColor;
+in float vDist;
+out vec4 fragColor;
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+void main() {
+    // Flow stripes travelling along -Z, wobbling sideways.
+    float flow = sin(vWorld.z * 0.35 - uTime * 1.2 + sin(vWorld.x * 0.2) * 1.5);
+    vec3 col = vColor * (0.92 + 0.16 * flow);
+    // Moving sparkle: a cell glints briefly, then the pattern moves on.
+    vec2 cell = floor(vWorld.xz * 2.0);
+    float g = hash(cell + floor(uTime * 2.0));
+    col += vec3(0.9) * step(0.985, g) * 0.5;
+    // Fresnel-ish: brighter where the view grazes the surface.
+    vec3 vd = normalize(uCamPos - vWorld);
+    col += vec3(0.25) * pow(1.0 - vd.y, 3.0);
+    float f = 1.0 - exp(-uFogDensity * uFogDensity * vDist * vDist);
+    col = mix(col, uFogColor, clamp(f, 0.0, 1.0));
+    fragColor = vec4(col, 0.85);
 }
 """
 
@@ -234,6 +296,11 @@ void main() {
     fun sky(): Program? = build(
         SKY_VERT, SKY_FRAG,
         arrayOf("uMVP", "uZenith", "uMid", "uHorizon", "uSunDir", "uSunColor", "uWarm")
+    )
+
+    fun water(): Program? = build(
+        WATER_VERT, WATER_FRAG,
+        arrayOf("uMVP", "uModel", "uCamPos", "uTime", "uFogColor", "uFogDensity")
     )
 
     fun blit(): Program? = build(

@@ -8,6 +8,7 @@ import android.opengl.Matrix
 import android.view.Surface
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.asin
 import kotlin.math.cos
@@ -30,24 +31,24 @@ import kotlin.math.sqrt
  * context (EGL14 surface switch) — no readback, no extra render pass.
  *
  * Performance (the point of this app):
- *  - ~30 draw calls total; trees/grass/flowers/clouds are instanced
- *    (glDrawElementsInstanced), so 9000 grass blades cost one call.
- *  - Grass/trees are split into spatial chunks; each chunk's bounding
- *    sphere is tested against the 6 frustum planes every frame, and
- *    off-screen chunks are skipped entirely.
+ *  - ~60-80 draw calls total; trees/grass/flowers/clouds are instanced
+ *    (glDrawElementsInstanced), so 24,000 grass blades cost a few calls.
+ *  - Grass/trees are split into a 6x6 grid of spatial chunks; each chunk's
+ *    bounding sphere is tested against the 6 frustum planes every frame,
+ *    off-screen chunks are skipped, and far chunks draw fewer instances
+ *    (distance LOD) — the 1 km map stays cheap.
  *  - Quality Low/Med/High changes the offscreen render resolution via
  *    an FBO (glBlitFramebuffer upscales to the screen) plus instance
  *    counts — no shader recompiles, no mesh rebuilds.
  *  - Target FPS 60/90/120: the display mode is requested by the
- *    Activity; if the frame-time EMA blows the budget for 2 s, quality
- *    drops one notch automatically (reported via [onAutoQuality]).
+ *    Activity. Quality and target FPS are MANUAL ONLY — the app never
+ *    changes them by itself, whatever the frame time does.
  *  - Zero allocation inside onDrawFrame: every matrix, plane and
  *    staging array is a reused field.
  */
 class JungleRenderer(
     private val onFps: (Int) -> Unit,
     private val onFade: (Float) -> Unit,
-    private val onAutoQuality: (Quality) -> Unit = {},
     private val onRecordEvent: (RecordEvent) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
@@ -57,9 +58,9 @@ class JungleRenderer(
         val renderScale: Float, val trees: Int, val grass: Int,
         val flowers: Int, val clouds: Int
     ) {
-        LOW(0.60f, 64, 2000, 240, 8),
-        MEDIUM(0.80f, 120, 4500, 600, 10),
-        HIGH(1.00f, 200, 9000, 1200, 16)
+        LOW(0.60f, 300, 6000, 500, 12),
+        MEDIUM(0.80f, 600, 14000, 1200, 16),
+        HIGH(1.00f, 900, 24000, 2000, 20)
     }
 
     companion object {
@@ -125,10 +126,13 @@ class JungleRenderer(
     private var lit: Shaders.Program? = null
     private var terrainProg: Shaders.Program? = null
     private var skyProg: Shaders.Program? = null
+    private var waterProg: Shaders.Program? = null
     private var blitProg: Shaders.Program? = null
     private var terrainMesh: GlMesh? = null
     private var skyMesh: GlMesh? = null
     private var mountainsMesh: GlMesh? = null
+    private var waterMesh: GlMesh? = null
+    private var pathMesh: GlMesh? = null
     private var skullMesh: GlMesh? = null
     private var figureMesh: GlMesh? = null
     private var greySphereMesh: GlMesh? = null
@@ -141,26 +145,30 @@ class JungleRenderer(
     private var butterflyMesh: GlMesh? = null
     private var deerStagMesh: GlMesh? = null
     private var deerDoeMesh: GlMesh? = null
+    private val houseMeshes = arrayOfNulls<GlMesh>(3)
+    private val npcBodyMeshes = arrayOfNulls<GlMesh>(3)
+    private var npcLegMesh: GlMesh? = null
 
     private class Chunk(val mesh: GlMesh, val cx: Float, val cy: Float, val cz: Float,
                         val r: Float, val count: Int)
     private val treeChunks = ArrayList<Chunk>()
     private val grassChunks = ArrayList<Chunk>()
+    private var treeTotal = 1
+    private var grassTotal = 1
 
     // Per-frame instance updates (horsemen bob, cloud drift) — reused arrays.
     private val horseBase = FloatArray(3 * 7)
     private val horseNow = FloatArray(3 * 7)
-    private val cloudBase = FloatArray(16 * 7)
-    private val cloudNow = FloatArray(16 * 7)
+    private val cloudBase = FloatArray(20 * 7)
+    private val cloudNow = FloatArray(20 * 7)
 
     // Animal flight paths — computed once, never reallocated per frame.
     private val birds = Scene.birds()
     private val butterflies = Scene.butterflySpots()
     private val deer = Scene.deer()
-
-    // ---- Target FPS: frame-time EMA + automatic quality drop ----
-    private var frameEma = 1f / 60f
-    private var overBudgetSecs = 0f
+    private val npcs = Scene.npcs()
+    private val houses = Scene.houses()
+    private val pathPose = FloatArray(3)
 
     // ---- Video recording (MediaRecorder surface via EGL14) ----
     @Volatile var recordSurface: Surface? = null // set by requestStartRecording
@@ -214,49 +222,75 @@ class JungleRenderer(
         lit = Shaders.lit()
         terrainProg = Shaders.terrain()
         skyProg = Shaders.sky()
+        waterProg = Shaders.water()
         blitProg = Shaders.blit()
 
         terrainMesh = GlMesh.upload(Scene.buildTerrain())
         skyMesh = GlMesh.upload(Scene.buildSkyDome())
         mountainsMesh = GlMesh.upload(Scene.buildMountains())
+        waterMesh = GlMesh.upload(Scene.buildWater())
+        pathMesh = GlMesh.upload(Scene.buildPaths())
         skullMesh = GlMesh.upload(Scene.buildSkull())
         figureMesh = GlMesh.upload(Scene.buildFigure())
         greySphereMesh = GlMesh.upload(Scene.buildGreySphere())
         greyPillarMesh = GlMesh.upload(Scene.buildGreyPillar())
         greyBlockMesh = GlMesh.upload(Scene.buildGreyBlock())
         horsemanMesh = GlMesh.upload(Scene.buildHorseman(), Scene.packInstances(Scene.horsemen()))
-        cloudMesh = GlMesh.upload(Scene.buildCloud(), Scene.packInstances(Scene.cloudPlacements(16)))
-        flowerMesh = GlMesh.upload(Scene.buildFlower(), Scene.packInstances(Scene.flowerPlacements(1200)))
+        cloudMesh = GlMesh.upload(Scene.buildCloud(), Scene.packInstances(Scene.cloudPlacements(20)))
+        flowerMesh = GlMesh.upload(Scene.buildFlower(), Scene.packInstances(Scene.flowerPlacements(2000)))
         birdMesh = GlMesh.upload(Scene.buildBird())
         butterflyMesh = GlMesh.upload(Scene.buildButterfly())
         deerStagMesh = GlMesh.upload(Scene.buildDeer(true))
         deerDoeMesh = GlMesh.upload(Scene.buildDeer(false))
-
-        // Trees: 4 chunks by quadrant. Grass: 8 chunks by quadrant x near/far.
-        treeChunks.clear()
-        val trees = Scene.treePlacements(200)
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x < 0f && it.z < -8f })
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x >= 0f && it.z < -8f })
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x < 0f && it.z >= -8f })
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x >= 0f && it.z >= -8f })
-        grassChunks.clear()
-        val grass = Scene.grassPlacements(9000)
-        for (sx in booleanArrayOf(true, false)) {
-            for (sz in booleanArrayOf(true, false)) {
-                for (near in booleanArrayOf(true, false)) {
-                    grassChunks += makeChunk(Scene.buildGrass(), grass.filter {
-                        (it.x < 0f) == sx && (it.z < -8f) == sz &&
-                            (dist2(it.x, it.z + 8f) < 55f * 55f) == near
-                    })
-                }
-            }
+        for (v in 0 until 3) {
+            houseMeshes[v] = GlMesh.upload(Scene.buildHouse(v))
+            npcBodyMeshes[v] = GlMesh.upload(Scene.buildNpcBody(v))
         }
+        npcLegMesh = GlMesh.upload(Scene.buildNpcLeg())
+
+        // Trees + grass: 6x6 grid of chunks over the 1 km map, so frustum
+        // culling and distance LOD stay fine-grained.
+        treeChunks.clear()
+        val trees = Scene.treePlacements(900)
+        treeTotal = trees.size.coerceAtLeast(1)
+        treeChunks += makeChunks(Scene.buildTree(), trees)
+        grassChunks.clear()
+        val grass = Scene.grassPlacements(24000)
+        grassTotal = grass.size.coerceAtLeast(1)
+        grassChunks += makeChunks(Scene.buildGrass(), grass)
 
         Scene.packInstances(Scene.horsemen()).copyInto(horseBase)
-        Scene.packInstances(Scene.cloudPlacements(16)).copyInto(cloudBase)
+        Scene.packInstances(Scene.cloudPlacements(20)).copyInto(cloudBase)
     }
 
     private fun dist2(x: Float, z: Float) = x * x + z * z
+
+    /** Split [list] into a 6x6 grid of chunks over the 1 km map. */
+    private fun makeChunks(data: MeshData, list: List<Scene.Placement>): List<Chunk> {
+        val cells = 6
+        val size = Scene.TERRAIN_SIZE / cells
+        val buckets = Array(cells * cells) { ArrayList<Scene.Placement>() }
+        for (p in list) {
+            val ix = ((p.x + Scene.TERRAIN_SIZE / 2f) / size).toInt().coerceIn(0, cells - 1)
+            val iz = ((p.z + Scene.TERRAIN_SIZE / 2f) / size).toInt().coerceIn(0, cells - 1)
+            buckets[ix + iz * cells] += p
+        }
+        val out = ArrayList<Chunk>()
+        for (iz in 0 until cells) {
+            for (ix in 0 until cells) {
+                val cell = buckets[ix + iz * cells]
+                if (cell.isEmpty()) continue
+                val cx = -Scene.TERRAIN_SIZE / 2f + (ix + 0.5f) * size
+                val cz = -Scene.TERRAIN_SIZE / 2f + (iz + 0.5f) * size
+                var cy = 0f
+                for (p in cell) cy += p.y
+                cy /= cell.size
+                val r = size * 0.75f + 12f
+                out += Chunk(GlMesh.upload(data, Scene.packInstances(cell)), cx, cy, cz, r, cell.size)
+            }
+        }
+        return out
+    }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         surfW = width
@@ -268,7 +302,6 @@ class JungleRenderer(
         val now = System.nanoTime()
         val dt = if (lastNanos == 0L) 0.016f else ((now - lastNanos) / 1e9f).coerceIn(0.001f, 0.05f)
         lastNanos = now
-        trackFrameTime(dt)
         updateTimeline(dt)
         updateCamera(dt)
         updateLighting()
@@ -283,7 +316,7 @@ class JungleRenderer(
         GLES30.glClearColor(fogColor[0], fogColor[1], fogColor[2], 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-        Matrix.perspectiveM(mProj, 0, 55f, fboW.toFloat() / fboH, 0.5f, 500f)
+        Matrix.perspectiveM(mProj, 0, 55f, fboW.toFloat() / fboH, 0.5f, 1500f)
         Matrix.setLookAtM(mView, 0,
             camPos[0], camPos[1], camPos[2],
             camLook[0], camLook[1], camLook[2], 0f, 1f, 0f)
@@ -300,6 +333,10 @@ class JungleRenderer(
         drawFlowers()
         drawHorsemen()
         drawFigure()
+        drawHouses()
+        drawPaths()
+        drawNpcs()
+        drawWater()
         drawClouds()
         drawAnimals()
 
@@ -333,40 +370,6 @@ class JungleRenderer(
         }
     }
 
-    /** Frame-time EMA vs the target-FPS budget; drop quality if it blows. */
-    private fun trackFrameTime(dt: Float) {
-        frameEma = frameEma * 0.95f + dt * 0.05f
-        if (targetFps <= 60) {
-            overBudgetSecs = 0f
-            return
-        }
-        val budget = 1f / targetFps
-        if (frameEma > budget * 1.12f) {
-            overBudgetSecs += dt
-            if (overBudgetSecs > 2f) {
-                overBudgetSecs = 0f
-                frameEma = budget
-                val next = when (quality) {
-                    Quality.HIGH -> Quality.MEDIUM
-                    Quality.MEDIUM -> Quality.LOW
-                    Quality.LOW -> null
-                }
-                if (next != null) {
-                    quality = next
-                    onAutoQuality(next)
-                }
-            }
-        } else {
-            overBudgetSecs = 0f
-        }
-    }
-
-    /** Called when the user changes target FPS or quality: restart the watch. */
-    fun resetAutoQuality() {
-        frameEma = 1f / targetFps.coerceAtLeast(1)
-        overBudgetSecs = 0f
-    }
-
     // ================= Timeline / camera / lighting =================
 
     private fun updateTimeline(dt: Float) {
@@ -383,15 +386,18 @@ class JungleRenderer(
     private fun updateCamera(dt: Float) {
         if (tour) {
             // Slow cinematic orbit: ~45 s per revolution, gentle height swell.
+            // Radius breathes 30..80 m and the look point drifts between the
+            // clearing and the village, so the tour shows the whole 1 km map.
             tourYaw += dt * (2f * PI.toFloat() / 45f)
-            val r = 30f + 5f * sin(animalClock * 0.10f)
-            val h = 9f + 3f * sin(animalClock * 0.07f)
+            val r = 55f + 25f * sin(animalClock * 0.05f)
+            val h = 10f + 6f * sin(animalClock * 0.07f)
             camPos[0] = sin(tourYaw) * r
             camPos[1] = h
             camPos[2] = -10f + cos(tourYaw) * r
-            camLook[0] = 0f
-            camLook[1] = 4.5f
-            camLook[2] = -12f
+            val w = sin(animalClock * 0.05f) * 0.5f + 0.5f
+            camLook[0] = -60f * w
+            camLook[1] = 4.5f + 1.5f * w
+            camLook[2] = -12f + 72f * w
             return
         }
         if (playing) {
@@ -456,7 +462,7 @@ class JungleRenderer(
             val ox = camPos[0] - orbitTarget[0]
             val oy = camPos[1] - orbitTarget[1]
             val oz = camPos[2] - orbitTarget[2]
-            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 70f)
+            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 400f)
             orbitYaw = atan2(ox, oz)
             orbitPitch = asin((oy / orbitRadius).coerceIn(-1f, 1f))
             playing = false
@@ -466,7 +472,7 @@ class JungleRenderer(
             val ox = camPos[0] - orbitTarget[0]
             val oy = camPos[1] - orbitTarget[1]
             val oz = camPos[2] - orbitTarget[2]
-            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 70f)
+            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 400f)
             orbitYaw = atan2(ox, oz)
             orbitPitch = asin((oy / orbitRadius).coerceIn(-1f, 1f))
             playing = false
@@ -477,7 +483,7 @@ class JungleRenderer(
 
     fun onUserPinch(factor: Float) {
         if (playing || tour) onUserDrag(0f, 0f) // same switch as a drag
-        orbitRadius = (orbitRadius / factor).coerceIn(8f, 70f)
+        orbitRadius = (orbitRadius / factor).coerceIn(8f, 400f)
     }
 
     /** Start recording the 12 s loop to [surface] (from MediaRecorder). */
@@ -604,7 +610,7 @@ class JungleRenderer(
         GLES30.glUniform1f(p.u("uTime"), time)
         GLES30.glUniform1f(p.u("uSway"), sway)
         GLES30.glUniform3f(p.u("uFogColor"), fogColor[0], fogColor[1], fogColor[2])
-        GLES30.glUniform1f(p.u("uFogDensity"), 0.0055f + dark * 0.0205f)
+        GLES30.glUniform1f(p.u("uFogDensity"), 0.0030f + dark * 0.0205f)
     }
 
     private fun drawSky() {
@@ -612,7 +618,7 @@ class JungleRenderer(
         GLES30.glUseProgram(p.id)
         identity(mModel)
         Matrix.translateM(mModel, 0, camPos[0], camPos[1], camPos[2])
-        Matrix.scaleM(mModel, 0, 380f, 380f, 380f)
+        Matrix.scaleM(mModel, 0, 1200f, 1200f, 1200f)
         Matrix.multiplyMM(mMVP, 0, mVP, 0, mModel, 0)
         GLES30.glUniformMatrix4fv(p.u("uMVP"), 1, false, mMVP, 0)
         GLES30.glUniform3f(p.u("uZenith"), zenith[0], zenith[1], zenith[2])
@@ -651,7 +657,7 @@ class JungleRenderer(
         GLES30.glUniform3f(p.u("uCamPos"), camPos[0], camPos[1], camPos[2])
         GLES30.glUniform1f(p.u("uMorph"), morph)
         GLES30.glUniform3f(p.u("uFogColor"), fogColor[0], fogColor[1], fogColor[2])
-        GLES30.glUniform1f(p.u("uFogDensity"), 0.0055f + dark * 0.0205f)
+        GLES30.glUniform1f(p.u("uFogDensity"), 0.0030f + dark * 0.0205f)
         terrainMesh?.draw()
     }
 
@@ -699,7 +705,7 @@ class JungleRenderer(
         useLit(mModel, 0.25f) // canopies shiver gently in the wind
         for (c in treeChunks) {
             if (!sphereVisible(c.cx, c.cy, c.cz, c.r)) continue
-            c.mesh.drawInstanced(minOf(c.count, quality.trees / 4 + 1))
+            c.mesh.drawInstanced(lodCount(c, quality.trees, treeTotal))
         }
     }
 
@@ -709,8 +715,23 @@ class JungleRenderer(
         val grow = morph
         for (c in grassChunks) {
             if (!sphereVisible(c.cx, c.cy, c.cz, c.r)) continue
-            c.mesh.drawInstanced(((minOf(c.count, quality.grass / 8 + 1)).toFloat() * grow).toInt())
+            val n = (lodCount(c, quality.grass, grassTotal).toFloat() * grow).toInt()
+            c.mesh.drawInstanced(n)
         }
+    }
+
+    /**
+     * Distance LOD for a chunk: the quality cap is spread over chunks in
+     * proportion to their instance counts, then thinned with distance
+     * (instances are in random order, so the first N are a fair subsample).
+     */
+    private fun lodCount(c: Chunk, cap: Int, total: Int): Int {
+        val dx = c.cx - camPos[0]
+        val dy = c.cy - camPos[1]
+        val dz = c.cz - camPos[2]
+        val d = sqrt(dx * dx + dy * dy + dz * dz)
+        val factor = if (d < 200f) 1f else if (d < 450f) 0.55f else 0.3f
+        return (cap.toFloat() * c.count / total * factor).toInt()
     }
 
     private fun drawFlowers() {
@@ -750,6 +771,114 @@ class JungleRenderer(
         figureMesh?.draw()
     }
 
+    /** The village: 6 houses around the clearing, each facing the centre. */
+    private fun drawHouses() {
+        val s = Scene.smoothstep(0.3f, 0.8f, morph)
+        if (s <= 0.01f) return
+        for (h in houses) {
+            identity(mModel)
+            Matrix.translateM(mModel, 0, h.x, Scene.heightAt(h.x, h.z), h.z)
+            Matrix.rotateM(mModel, 0, Math.toDegrees(h.yaw.toDouble()).toFloat(), 0f, 1f, 0f)
+            Matrix.scaleM(mModel, 0, s, s, s)
+            useLit(mModel, 0f)
+            houseMeshes[h.variant]?.draw()
+        }
+    }
+
+    /** Dirt paths: one flat strip mesh following the terrain. */
+    private fun drawPaths() {
+        identity(mModel)
+        useLit(mModel, 0f)
+        pathMesh?.draw()
+    }
+
+    /** NPCs walking the paths (one idle in the village), following the terrain. */
+    private fun drawNpcs() {
+        val s = Scene.smoothstep(0.3f, 0.8f, morph)
+        if (s <= 0.01f) return
+        val t = animalClock
+        for (npc in npcs) {
+            val x: Float
+            val z: Float
+            val yaw: Float
+            val stepPhase: Float
+            if (npc.idle) {
+                x = Scene.VILLAGE_X + 2f
+                z = Scene.VILLAGE_Z + 6f
+                yaw = t * 0.25f
+                stepPhase = 0f
+            } else {
+                val len = Scene.pathLength(npc.path)
+                val travelled = npc.offset + t * npc.speed
+                val forward: Boolean
+                val d: Float
+                if (Scene.PATHS[npc.path].closed) {
+                    d = travelled
+                    forward = true
+                } else {
+                    // Out-and-back: ping-pong along the path.
+                    val period = 2f * len
+                    val dd = ((travelled % period) + period) % period
+                    if (dd <= len) {
+                        d = dd
+                        forward = true
+                    } else {
+                        d = 2f * len - dd
+                        forward = false
+                    }
+                }
+                Scene.pathPose(npc.path, d, pathPose)
+                x = pathPose[0]
+                z = pathPose[1]
+                yaw = pathPose[2] + if (forward) 0f else PI.toFloat()
+                stepPhase = t * npc.speed * 3.5f
+            }
+            val y = Scene.heightAt(x, z)
+            val bob = abs(sin(stepPhase)) * 0.05f
+            val swing = sin(stepPhase) * 0.5f
+            val hipY = y + 0.82f + bob
+            // Body (torso + head + hat), pivoting at the hip.
+            identity(mModel)
+            Matrix.translateM(mModel, 0, x, hipY, z)
+            Matrix.rotateM(mModel, 0, Math.toDegrees(yaw.toDouble()).toFloat(), 0f, 1f, 0f)
+            Matrix.scaleM(mModel, 0, s, s, s)
+            useLit(mModel, 0f)
+            npcBodyMeshes[npc.variant]?.draw()
+            // Legs: swing opposite each other around their hip pivots.
+            for (side in floatArrayOf(-0.09f, 0.09f)) {
+                val sw = if (side < 0f) swing else -swing
+                identity(mModel)
+                Matrix.translateM(mModel, 0, x, hipY, z)
+                Matrix.rotateM(mModel, 0, Math.toDegrees(yaw.toDouble()).toFloat(), 0f, 1f, 0f)
+                Matrix.translateM(mModel, 0, side, 0f, 0f)
+                Matrix.rotateM(mModel, 0, Math.toDegrees(sw.toDouble()).toFloat(), 1f, 0f, 0f)
+                Matrix.scaleM(mModel, 0, s, s, s)
+                useLit(mModel, 0f)
+                npcLegMesh?.draw()
+            }
+        }
+    }
+
+    /** River + lake: one transparent draw, flow stripes + sparkle, no reflections. */
+    private fun drawWater() {
+        val p = waterProg ?: return
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDepthMask(false)
+        GLES30.glUseProgram(p.id)
+        identity(mModel)
+        Matrix.multiplyMM(mMVP, 0, mVP, 0, mModel, 0)
+        GLES30.glUniformMatrix4fv(p.u("uMVP"), 1, false, mMVP, 0)
+        GLES30.glUniformMatrix4fv(p.u("uModel"), 1, false, mModel, 0)
+        GLES30.glUniform3f(p.u("uCamPos"), camPos[0], camPos[1], camPos[2])
+        GLES30.glUniform1f(p.u("uTime"), animalClock)
+        GLES30.glUniform3f(p.u("uFogColor"), fogColor[0], fogColor[1], fogColor[2])
+        GLES30.glUniform1f(p.u("uFogDensity"), 0.0030f + dark * 0.0205f)
+        waterMesh?.draw()
+        GLES30.glDepthMask(true)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
     private fun drawClouds() {
         // Drift +x, wrap around; low layer drifts slower than the high one.
         // Instance buffer rewritten every frame.
@@ -757,7 +886,7 @@ class JungleRenderer(
             val o = i * 7
             val drift = if (cloudBase[o + 1] < 24f) 0.3f else 0.5f
             var x = cloudBase[o] + cloudClock * drift
-            x = ((x + 95f) % 190f + 190f) % 190f - 95f
+            x = ((x + 480f) % 960f + 960f) % 960f - 480f
             cloudNow[o] = x
             cloudNow[o + 1] = cloudBase[o + 1]
             cloudNow[o + 2] = cloudBase[o + 2]

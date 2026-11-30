@@ -16,7 +16,6 @@
     <string name="rec_saved">Video tersimpan: %1$s</string>
     <string name="rec_failed">Gagal merekam: %1$s</string>
     <string name="rec_failed_empty">Rekaman gagal — tidak ada frame yang tersimpan</string>
-    <string name="auto_quality">Kualitas diturunkan ke %1$s biar FPS kejaga</string>
     <string name="splash_subtitle">Hutan purba • Patung tengkorak raksasa • Tiga penunggang kuda</string>
     <string name="splash_tap">Ketuk untuk memulai</string>
 </resources>

@@ -1,6 +1,8 @@
 package com.hozinking.skulljungle
 
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
@@ -11,9 +13,17 @@ import kotlin.math.sqrt
  * no bitmap textures. Colours are per-vertex; the terrain checker/grass
  * mix is computed in the fragment shader from world position.
  *
- * Layout (metres, Y up, -Z is "into" the jungle):
+ * Layout (metres, Y up, -Z is "into" the jungle), 1 km x 1 km map:
  *   skull statue at (0, -24), horsemen field around (0, -2),
- *   greybox shapes around z = -14..-22, tiny figure at (0, 4).
+ *   greybox shapes around z = -14..-22, tiny figure at (0, 4),
+ *   village at (-80, 90), river in the east (x ~ 220..380) flowing
+ *   north-south into a lake at (280, -260), dirt paths linking it all.
+ *
+ * Terrain is a real procedural heightmap (3-octave value noise: hills,
+ * valleys, gentle slopes, mounds), NOT flat: the river and lake are
+ * carved into low ground, the village sits on flattened ground, and
+ * paths/NPCs/animals all follow [heightAt]. Normals are computed once
+ * at build time from finite differences — never per frame.
  */
 object Scene {
     // ---- Colours (linear-ish 0..1 RGB) ----
@@ -36,6 +46,21 @@ object Scene {
     val RIDER_CLOTH = floatArrayOf(0.45f, 0.12f, 0.10f)
     val FIGURE = floatArrayOf(0.12f, 0.12f, 0.13f)
     val CLOUD = floatArrayOf(0.96f, 0.96f, 0.97f)
+    val DIRT = floatArrayOf(0.52f, 0.40f, 0.26f)
+    val PATH_EDGE = floatArrayOf(0.16f, 0.36f, 0.12f)
+    val WATER_DEEP = floatArrayOf(0.05f, 0.22f, 0.30f)
+    val WATER_SHALLOW = floatArrayOf(0.12f, 0.42f, 0.48f)
+    val SKIN = floatArrayOf(0.75f, 0.55f, 0.40f)
+    val STRAW = floatArrayOf(0.75f, 0.62f, 0.35f)
+    val PANTS = floatArrayOf(0.16f, 0.16f, 0.20f)
+
+    // ---- Map landmarks ----
+    const val VILLAGE_X = -80f
+    const val VILLAGE_Z = 90f
+    const val WATER_Y = -0.35f // river + lake surface; beds are carved to -1.2
+    const val LAKE_X = 280f
+    const val LAKE_Z = -260f
+    const val LAKE_R = 55f
 
     // ---- Deterministic value noise (fixed seed -> same world every run) ----
     private fun hash2(ix: Int, iz: Int): Float {
@@ -66,18 +91,48 @@ object Scene {
         return t * t * (3f - 2f * t)
     }
 
-    /** Rolling hills, flatter near the centre, rising towards the edges. */
-    fun heightAt(x: Float, z: Float): Float {
+    /** River centreline x as a function of z (meanders north-south, east side). */
+    fun riverX(z: Float): Float = 300f + 80f * sin(z * 0.004f + 0.5f)
+
+    /** Distance to the nearest water (river centreline or lake edge). */
+    fun riverDist(x: Float, z: Float): Float {
+        val dRiver = abs(x - riverX(z))
+        val dx = x - LAKE_X
+        val dz = z - LAKE_Z
+        val dLake = sqrt(dx * dx + dz * dz) - LAKE_R
+        return minOf(dRiver, dLake)
+    }
+
+    /** Raw hills: 3 octaves — big rolling hills, medium slopes, small mounds. */
+    private fun rawHeight(x: Float, z: Float): Float {
         val n1 = noise2(x * 0.045f + 7.3f, z * 0.045f + 2.9f)
         val n2 = noise2(x * 0.13f + 1.7f, z * 0.13f + 8.4f)
+        val n3 = noise2(x * 0.35f + 4.2f, z * 0.35f + 6.1f)
         val d = sqrt(x * x + z * z)
-        val edge = 1f + smoothstep(50f, 95f, d) * 1.2f
-        return ((n1 - 0.5f) * 3.2f + (n2 - 0.5f) * 1.1f) * edge
+        val edge = 1f + smoothstep(380f, 480f, d) * 2.0f
+        return ((n1 - 0.5f) * 7.0f + (n2 - 0.5f) * 2.2f + (n3 - 0.5f) * 0.9f) * edge
+    }
+
+    /** Ground level of the flattened village clearing (fixed at startup). */
+    private val VILLAGE_H = rawHeight(VILLAGE_X, VILLAGE_Z)
+
+    /**
+     * Final terrain height: raw hills, flattened under the village,
+     * carved down to the river/lake beds near water.
+     */
+    fun heightAt(x: Float, z: Float): Float {
+        var h = rawHeight(x, z)
+        val vx = x - VILLAGE_X
+        val vz = z - VILLAGE_Z
+        val vd = sqrt(vx * vx + vz * vz)
+        h = lerp(h, VILLAGE_H, smoothstep(45f, 20f, vd))
+        h = lerp(h, -1.2f, smoothstep(14f, 4f, riverDist(x, z)))
+        return h
     }
 
     // ---- Terrain ----
-    const val TERRAIN_SIZE = 200f
-    const val TERRAIN_SEGS = 128
+    const val TERRAIN_SIZE = 1000f
+    const val TERRAIN_SEGS = 160
 
     fun buildTerrain(): MeshData {
         val b = MeshBuilder()
@@ -262,9 +317,9 @@ object Scene {
         for (i in 0 until n) {
             val a0 = i.toFloat() / n * 2f * PI.toFloat()
             val a1 = (i + 1).toFloat() / n * 2f * PI.toFloat()
-            val r0 = 150f + noise2(i * 0.7f, 3.1f) * 40f
-            val r1 = 150f + noise2((i + 1) * 0.7f, 3.1f) * 40f
-            val h = 26f + noise2(i * 1.3f, 7.7f) * 30f
+            val r0 = 540f + noise2(i * 0.7f, 3.1f) * 60f
+            val r1 = 540f + noise2((i + 1) * 0.7f, 3.1f) * 60f
+            val h = 60f + noise2(i * 1.3f, 7.7f) * 50f
             val am = (a0 + a1) / 2f
             val rm = (r0 + r1) / 2f
             val x0 = cos(a0) * r0; val z0 = -10f + sin(a0) * r0
@@ -300,10 +355,11 @@ object Scene {
         val wing2 = floatArrayOf(0.85f, 0.35f, 0.65f)
         val up = floatArrayOf(0f, 1f, 0f)
         // Left wing (orange) and right wing (purple), horizontal quads.
-        b.face(floatArrayOf(-0.16f, 0f, -0.07f), floatArrayOf(-0.01f, 0f, -0.07f),
-            floatArrayOf(-0.01f, 0f, 0.07f), floatArrayOf(-0.16f, 0f, 0.07f), up, wing)
-        b.face(floatArrayOf(0.01f, 0f, -0.07f), floatArrayOf(0.16f, 0f, -0.07f),
-            floatArrayOf(0.16f, 0f, 0.07f), floatArrayOf(0.01f, 0f, 0.07f), up, wing2)
+        // Corner order winds CCW seen from above, or the wings are culled.
+        b.face(floatArrayOf(-0.16f, 0f, -0.07f), floatArrayOf(-0.16f, 0f, 0.07f),
+            floatArrayOf(-0.01f, 0f, 0.07f), floatArrayOf(-0.01f, 0f, -0.07f), up, wing)
+        b.face(floatArrayOf(0.01f, 0f, -0.07f), floatArrayOf(0.01f, 0f, 0.07f),
+            floatArrayOf(0.16f, 0f, 0.07f), floatArrayOf(0.16f, 0f, -0.07f), up, wing2)
         b.box(0f, 0f, 0f, 0.03f, 0.03f, 0.16f, floatArrayOf(0.12f, 0.10f, 0.08f))
         return b.build()
     }
@@ -328,6 +384,295 @@ object Scene {
         return b.build()
     }
 
+    // ---- House: walls + prism roof + door + windows + chimney, front +Z. ----
+    fun buildHouse(variant: Int): MeshData {
+        val b = MeshBuilder()
+        val walls = arrayOf(
+            floatArrayOf(0.85f, 0.78f, 0.62f),
+            floatArrayOf(0.75f, 0.65f, 0.50f),
+            floatArrayOf(0.70f, 0.75f, 0.78f)
+        )[variant % 3]
+        val roof = arrayOf(
+            floatArrayOf(0.55f, 0.25f, 0.15f),
+            floatArrayOf(0.35f, 0.30f, 0.25f),
+            floatArrayOf(0.25f, 0.35f, 0.45f)
+        )[variant % 3]
+        // Walls.
+        b.box(0f, 1.2f, 0f, 4f, 2.4f, 3.5f, walls)
+        // Roof: two sloped quads, ridge along Z at y 3.6, eaves at y 2.4.
+        // Corner order winds CCW from outside (up-left / up-right).
+        val slopeL = floatArrayOf(-0.75f, 0.66f, 0f)
+        val slopeR = floatArrayOf(0.75f, 0.66f, 0f)
+        val nl = sqrt(slopeL[0] * slopeL[0] + slopeL[1] * slopeL[1])
+        val nr = sqrt(slopeR[0] * slopeR[0] + slopeR[1] * slopeR[1])
+        b.face(floatArrayOf(-2.2f, 2.4f, -1.95f), floatArrayOf(-2.2f, 2.4f, 1.95f),
+            floatArrayOf(0f, 3.6f, 1.95f), floatArrayOf(0f, 3.6f, -1.95f),
+            floatArrayOf(slopeL[0] / nl, slopeL[1] / nl, 0f), roof)
+        b.face(floatArrayOf(0f, 3.6f, -1.95f), floatArrayOf(0f, 3.6f, 1.95f),
+            floatArrayOf(2.2f, 2.4f, 1.95f), floatArrayOf(2.2f, 2.4f, -1.95f),
+            floatArrayOf(slopeR[0] / nr, slopeR[1] / nr, 0f), roof)
+        // Gable triangles (front +Z, back -Z), wall colour.
+        val f0 = b.vertex(-2f, 2.4f, 1.75f, 0f, 0f, 1f, walls[0], walls[1], walls[2])
+        val f1 = b.vertex(2f, 2.4f, 1.75f, 0f, 0f, 1f, walls[0], walls[1], walls[2])
+        val f2 = b.vertex(0f, 3.6f, 1.75f, 0f, 0f, 1f, walls[0], walls[1], walls[2])
+        b.tri(f0, f1, f2)
+        val k0 = b.vertex(2f, 2.4f, -1.75f, 0f, 0f, -1f, walls[0], walls[1], walls[2])
+        val k1 = b.vertex(-2f, 2.4f, -1.75f, 0f, 0f, -1f, walls[0], walls[1], walls[2])
+        val k2 = b.vertex(0f, 3.6f, -1.75f, 0f, 0f, -1f, walls[0], walls[1], walls[2])
+        b.tri(k0, k1, k2)
+        // Door + windows on the front face.
+        b.box(0.7f, 0.9f, 1.78f, 0.8f, 1.8f, 0.1f, floatArrayOf(0.25f, 0.16f, 0.10f))
+        val win = floatArrayOf(0.95f, 0.85f, 0.45f)
+        b.box(-1.1f, 1.4f, 1.78f, 0.7f, 0.7f, 0.1f, win)
+        b.box(1.5f, 1.4f, 1.78f, 0.5f, 0.5f, 0.1f, win)
+        // Chimney.
+        b.box(1.2f, 3.6f, -0.8f, 0.4f, 1.4f, 0.4f, floatArrayOf(0.45f, 0.35f, 0.30f))
+        return b.build()
+    }
+
+    // ---- NPC: body mesh, hip at y = 0 (legs are a separate mesh so they
+    // can swing). Shirt colour varies by variant; head + straw hat on top.
+    fun buildNpcBody(variant: Int): MeshData {
+        val b = MeshBuilder()
+        val shirt = arrayOf(
+            floatArrayOf(0.45f, 0.12f, 0.10f),
+            floatArrayOf(0.15f, 0.30f, 0.55f),
+            floatArrayOf(0.25f, 0.45f, 0.20f)
+        )[variant % 3]
+        b.box(0f, 0.28f, 0f, 0.42f, 0.56f, 0.26f, shirt) // torso
+        b.box(-0.26f, 0.28f, 0f, 0.12f, 0.5f, 0.12f, shirt) // left arm
+        b.box(0.26f, 0.28f, 0f, 0.12f, 0.5f, 0.12f, shirt) // right arm
+        b.sphere(0f, 0.72f, 0f, 0.15f, 0.15f, 0.15f, SKIN, 6, 8) // head
+        b.cone(0f, 0.88f, 0f, 0.2f, 0.14f, STRAW, sides = 6) // straw hat
+        return b.build()
+    }
+
+    /** One NPC leg, hip pivot at y = 0, foot at y = -0.8. */
+    fun buildNpcLeg(): MeshData {
+        val b = MeshBuilder()
+        b.box(0f, -0.4f, 0f, 0.13f, 0.8f, 0.13f, PANTS)
+        b.box(0f, -0.78f, 0.03f, 0.14f, 0.08f, 0.24f, floatArrayOf(0.10f, 0.08f, 0.06f))
+        return b.build()
+    }
+
+    // ---- Water: river ribbon + lake disc, flat at WATER_Y, normals up. ----
+    fun buildWater(): MeshData {
+        val b = MeshBuilder()
+        val up = floatArrayOf(0f, 1f, 0f)
+        // River: stations every 20 m in z, 4 verts across (shallow edges).
+        val zs = -500f
+        val ze = 500f
+        val step = 20f
+        val n = ((ze - zs) / step).toInt()
+        var prev = IntArray(0)
+        for (s in 0..n) {
+            val z = zs + s * step
+            val cx = riverX(z)
+            val row = IntArray(4)
+            val offs = floatArrayOf(-8f, -3f, 3f, 8f)
+            val cols = arrayOf(WATER_SHALLOW, WATER_DEEP, WATER_DEEP, WATER_SHALLOW)
+            for (i in 0 until 4) {
+                row[i] = b.vertex(cx + offs[i], WATER_Y, z, up[0], up[1], up[2],
+                    cols[i][0], cols[i][1], cols[i][2])
+            }
+            if (s > 0) {
+                for (i in 0 until 3) {
+                    // Winding CCW seen from above (+Y) so the strip is
+                    // front-facing: (prev, row, prev+1) / (prev+1, row, row+1).
+                    b.tri(prev[i], row[i], prev[i + 1])
+                    b.tri(prev[i + 1], row[i], row[i + 1])
+                }
+            }
+            prev = row
+        }
+        // Lake: flat fan, deep centre, shallow rim.
+        val segs = 18
+        val centre = b.vertex(LAKE_X, WATER_Y, LAKE_Z, up[0], up[1], up[2],
+            WATER_DEEP[0], WATER_DEEP[1], WATER_DEEP[2])
+        var last = -1
+        for (i in 0..segs) {
+            val a = i.toFloat() / segs * 2f * PI.toFloat()
+            val x = LAKE_X + cos(a) * (LAKE_R + 3f)
+            val z = LAKE_Z + sin(a) * (LAKE_R + 3f)
+            val v = b.vertex(x, WATER_Y, z, up[0], up[1], up[2],
+                WATER_SHALLOW[0], WATER_SHALLOW[1], WATER_SHALLOW[2])
+            if (i > 0) b.tri(centre, v, last)
+            last = v
+        }
+        return b.build()
+    }
+
+    // ---- Dirt paths: flat strips following the terrain, edges fade to grass. ----
+    fun buildPaths(): MeshData {
+        val b = MeshBuilder()
+        val up = floatArrayOf(0f, 1f, 0f)
+        val pose = FloatArray(3)
+        val offs = floatArrayOf(-1.2f, -0.4f, 0.4f, 1.2f)
+        for (pi in PATHS.indices) {
+            val total = pathLength(pi)
+            val step = 4f
+            val n = (total / step).toInt().coerceAtLeast(1)
+            var prev = IntArray(0)
+            for (s in 0..n) {
+                val d = minOf(s * step, total)
+                pathPose(pi, d, pose)
+                val x = pose[0]
+                val z = pose[1]
+                val yaw = pose[2]
+                // Perpendicular to the walking direction.
+                val px = cos(yaw)
+                val pz = -sin(yaw)
+                val row = IntArray(4)
+                for (i in 0 until 4) {
+                    val wx = x + px * offs[i]
+                    val wz = z + pz * offs[i]
+                    val col = if (i == 0 || i == 3) PATH_EDGE else DIRT
+                    val shade = 0.92f + 0.16f * noise2(wx * 0.5f, wz * 0.5f)
+                    row[i] = b.vertex(wx, heightAt(wx, wz) + 0.06f, wz, up[0], up[1], up[2],
+                        col[0] * shade, col[1] * shade, col[2] * shade)
+                }
+                if (s > 0) {
+                    for (i in 0 until 3) {
+                        // Same CCW-from-above winding as the river strip.
+                        b.tri(prev[i], row[i], prev[i + 1])
+                        b.tri(prev[i + 1], row[i], row[i + 1])
+                    }
+                }
+                prev = row
+            }
+        }
+        return b.build()
+    }
+
+    // ---- Dirt paths: polylines NPCs walk on (and the path mesh follows). ----
+    data class Path(val pts: List<Pair<Float, Float>>, val closed: Boolean)
+
+    val PATHS: List<Path> = listOf(
+        // Village loop (closed).
+        Path(listOf(
+            Pair(-102f, 90f), Pair(-95f, 108f), Pair(-80f, 114f), Pair(-62f, 106f),
+            Pair(-58f, 90f), Pair(-66f, 72f), Pair(-82f, 68f), Pair(-98f, 76f)
+        ), true),
+        // Forest loop south of the village (closed).
+        Path(listOf(
+            Pair(-140f, 180f), Pair(-100f, 220f), Pair(-40f, 210f),
+            Pair(0f, 170f), Pair(-30f, 150f), Pair(-90f, 150f)
+        ), true),
+        // Village -> clearing -> skull (out and back).
+        Path(listOf(
+            Pair(-80f, 90f), Pair(-55f, 55f), Pair(-30f, 25f),
+            Pair(-8f, 5f), Pair(0f, -6f), Pair(0f, -20f)
+        ), false),
+        // Village -> river bank (out and back).
+        Path(listOf(
+            Pair(-80f, 90f), Pair(-30f, 85f), Pair(30f, 70f), Pair(110f, 55f),
+            Pair(200f, 40f), Pair(280f, 28f), Pair(330f, 22f)
+        ), false),
+        // Clearing loop around the horsemen field (closed).
+        Path(listOf(
+            Pair(-14f, 2f), Pair(0f, 10f), Pair(14f, 2f),
+            Pair(10f, -10f), Pair(-2f, -14f), Pair(-14f, -6f)
+        ), true)
+    )
+
+    // Cumulative segment lengths per path, computed once.
+    private val pathCum: List<FloatArray> = PATHS.map { p ->
+        val pts = p.pts
+        val n = if (p.closed) pts.size else pts.size - 1
+        val cum = FloatArray(n + 1)
+        for (i in 0 until n) {
+            val a = pts[i]
+            val b = pts[(i + 1) % pts.size]
+            val dx = b.first - a.first
+            val dz = b.second - a.second
+            cum[i + 1] = cum[i] + sqrt(dx * dx + dz * dz)
+        }
+        cum
+    }
+
+    fun pathLength(i: Int): Float = pathCum[i].last()
+
+    /**
+     * Position + yaw at [dist] metres along path [i]; writes x, z, yaw
+     * (radians, 0 = facing +Z) into [out]. Distance wraps for closed loops.
+     */
+    fun pathPose(i: Int, dist: Float, out: FloatArray) {
+        val p = PATHS[i]
+        val cum = pathCum[i]
+        val total = cum.last()
+        var d = ((dist % total) + total) % total
+        var seg = 0
+        while (seg < cum.size - 2 && d >= cum[seg + 1]) seg++
+        val a = p.pts[seg]
+        val b = p.pts[(seg + 1) % p.pts.size]
+        val segLen = cum[seg + 1] - cum[seg]
+        val u = if (segLen > 0.001f) (d - cum[seg]) / segLen else 0f
+        out[0] = a.first + (b.first - a.first) * u
+        out[1] = a.second + (b.second - a.second) * u
+        out[2] = atan2(b.first - a.first, b.second - a.second)
+    }
+
+    /** Shortest distance to any path centreline (keeps trees off the paths). */
+    fun pathDist(x: Float, z: Float): Float {
+        var best = Float.MAX_VALUE
+        for (p in PATHS) {
+            val pts = p.pts
+            val segs = if (p.closed) pts.size else pts.size - 1
+            for (i in 0 until segs) {
+                val a = pts[i]
+                val b = pts[(i + 1) % pts.size]
+                best = minOf(best, distToSeg(x, z, a, b))
+            }
+        }
+        return best
+    }
+
+    private fun distToSeg(x: Float, z: Float, a: Pair<Float, Float>, b: Pair<Float, Float>): Float {
+        val dx = b.first - a.first
+        val dz = b.second - a.second
+        val len2 = dx * dx + dz * dz
+        if (len2 < 0.001f) {
+            val ex = x - a.first
+            val ez = z - a.second
+            return sqrt(ex * ex + ez * ez)
+        }
+        var t = ((x - a.first) * dx + (z - a.second) * dz) / len2
+        t = t.coerceIn(0f, 1f)
+        val px = a.first + dx * t
+        val pz = a.second + dz * t
+        val ex = x - px
+        val ez = z - pz
+        return sqrt(ex * ex + ez * ez)
+    }
+
+    // ---- NPCs: walk the paths (one stands idle in the village). ----
+    data class Npc(val path: Int, val offset: Float, val speed: Float, val variant: Int, val idle: Boolean)
+
+    fun npcs(): List<Npc> = listOf(
+        Npc(0, 0f, 1.1f, 0, false),   // village loop
+        Npc(0, 55f, 0.9f, 1, false),  // village loop, opposite side
+        Npc(1, 10f, 1.2f, 2, false),  // forest loop
+        Npc(2, 0f, 1.0f, 0, false),   // village -> skull, out and back
+        Npc(3, 20f, 1.3f, 1, false),  // village -> river, out and back
+        Npc(0, 0f, 0f, 2, true)       // idle in the village
+    )
+
+    // ---- Houses: 6 around the village clearing, facing the centre. ----
+    data class House(val x: Float, val z: Float, val yaw: Float, val variant: Int)
+
+    fun houses(): List<House> {
+        val list = ArrayList<House>()
+        val angles = floatArrayOf(0.3f, 1.4f, 2.5f, 3.6f, 4.7f, 5.6f)
+        for (i in angles.indices) {
+            val a = angles[i]
+            val r = 20f + (i % 2) * 7f
+            val x = VILLAGE_X + cos(a) * r
+            val z = VILLAGE_Z + sin(a) * r
+            list.add(House(x, z, a + PI.toFloat(), i % 3))
+        }
+        return list
+    }
+
     // ---- Instance placement (seeded Random -> identical every run). ----
     data class Placement(val x: Float, val y: Float, val z: Float, val scale: Float, val tint: FloatArray)
 
@@ -347,17 +692,25 @@ object Scene {
         return out
     }
 
+    /** Trees over the 1 km map: dense near the centre, sparser far away. */
     fun treePlacements(max: Int): List<Placement> {
         val rnd = java.util.Random(1337L)
         val list = ArrayList<Placement>()
         var guard = 0
-        while (list.size < max && guard++ < max * 40) {
+        while (list.size < max && guard++ < max * 60) {
+            val near = list.size < max * 3 / 5
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 14f + rnd.nextFloat() * 74f
+            val r = if (near) 14f + rnd.nextFloat() * 186f else 200f + rnd.nextFloat() * 280f
             val x = cos(a) * r
             val z = -10f + sin(a) * r
-            if (kotlin.math.abs(x) < 5f && z > -30f && z < 2f) continue // keep the clearing + horsemen field open
-            if (kotlin.math.abs(x) < 8f && z < -18f && z > -30f) continue // skull approach
+            if (abs(x) > 490f || abs(z) > 490f) continue
+            if (abs(x) < 5f && z > -30f && z < 2f) continue // keep the clearing + horsemen field open
+            if (abs(x) < 8f && z < -18f && z > -30f) continue // skull approach
+            val vx = x - VILLAGE_X
+            val vz = z - VILLAGE_Z
+            if (vx * vx + vz * vz < 35f * 35f) continue // village clearing
+            if (riverDist(x, z) < 10f) continue // river + lake
+            if (pathDist(x, z) < 3f) continue // keep paths clear
             var ok = true
             for (p in list) {
                 val dx = p.x - x; val dz = p.z - z
@@ -371,14 +724,22 @@ object Scene {
         return list
     }
 
+    /** Grass: dense near the centre, thinner far away (chunk LOD thins it more). */
     fun grassPlacements(max: Int): List<Placement> {
         val rnd = java.util.Random(4242L)
         val list = ArrayList<Placement>()
         while (list.size < max) {
+            val near = list.size < max * 2 / 3
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 3f + rnd.nextFloat() * 92f
+            val r = if (near) 3f + rnd.nextFloat() * 177f else 180f + rnd.nextFloat() * 300f
             val x = cos(a) * r
             val z = -8f + sin(a) * r
+            if (abs(x) > 495f || abs(z) > 495f) continue
+            val vx = x - VILLAGE_X
+            val vz = z - VILLAGE_Z
+            if (vx * vx + vz * vz < 32f * 32f) continue // village clearing
+            if (riverDist(x, z) < 9f) continue // river + lake
+            if (pathDist(x, z) < 1.2f) continue // keep paths clear
             val s = 0.7f + rnd.nextFloat() * 0.9f
             val g = 0.75f + rnd.nextFloat() * 0.5f
             list.add(Placement(x, heightAt(x, z), z, s, floatArrayOf(0.85f * g, g, 0.8f * g)))
@@ -397,9 +758,14 @@ object Scene {
         )
         while (list.size < max) {
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 3f + rnd.nextFloat() * 85f
+            val r = 3f + rnd.nextFloat() * 157f
             val x = cos(a) * r
             val z = -8f + sin(a) * r
+            val vx = x - VILLAGE_X
+            val vz = z - VILLAGE_Z
+            if (vx * vx + vz * vz < 32f * 32f) continue
+            if (riverDist(x, z) < 9f) continue
+            if (pathDist(x, z) < 2f) continue
             val s = 0.8f + rnd.nextFloat() * 0.7f
             list.add(Placement(x, heightAt(x, z), z, s, tints[rnd.nextInt(tints.size)]))
         }
@@ -412,9 +778,9 @@ object Scene {
         for (i in 0 until max) {
             // First half: high layer (fast drift), rest: low layer (slow, bigger, greyer).
             val high = i < max / 2
-            val x = -90f + rnd.nextFloat() * 180f
+            val x = -450f + rnd.nextFloat() * 900f
             val y = if (high) 26f + rnd.nextFloat() * 14f else 17f + rnd.nextFloat() * 6f
-            val z = -90f + rnd.nextFloat() * 120f
+            val z = -450f + rnd.nextFloat() * 900f
             val s = if (high) 4f + rnd.nextFloat() * 4f else 6f + rnd.nextFloat() * 4f
             val t = if (high) 1f else 0.9f
             list.add(Placement(x, y, z, s, floatArrayOf(t, t, t)))
