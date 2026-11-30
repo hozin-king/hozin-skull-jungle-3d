@@ -42,6 +42,17 @@
             android:textColor="#8FFF9E"
             android:textSize="14sp"
             android:fontFamily="monospace" />
+
+        <TextView
+            android:id="@+id/rec_indicator"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:text="● REC"
+            android:textColor="#FF5252"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
     </LinearLayout>
 
     <!-- Bottom control bar. -->
@@ -87,6 +98,7 @@
             android:layout_marginStart="8dp"
             android:text="@string/quality_low"
             android:textColor="#FFFFFF"
+            android:textSize="12sp"
             android:background="#FF333333" />
 
         <Button
@@ -96,6 +108,7 @@
             android:layout_marginStart="4dp"
             android:text="@string/quality_med"
             android:textColor="#FFFFFF"
+            android:textSize="12sp"
             android:background="#FF333333" />
 
         <Button
@@ -105,7 +118,38 @@
             android:layout_marginStart="4dp"
             android:text="@string/quality_high"
             android:textColor="#FFFFFF"
+            android:textSize="12sp"
             android:background="#FF333333" />
+
+        <Button
+            android:id="@+id/fps_target_button"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginStart="4dp"
+            android:text="60 FPS"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:background="#FF333333" />
+
+        <Button
+            android:id="@+id/tour_button"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginStart="4dp"
+            android:text="@string/tour"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:background="#FF333333" />
+
+        <Button
+            android:id="@+id/record_button"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginStart="4dp"
+            android:text="@string/record"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:background="#FFB71C1C" />
     </LinearLayout>
 
     <!-- Splash screen: title, subtitle, tap to start. -->

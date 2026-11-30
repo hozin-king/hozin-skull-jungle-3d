@@ -34,9 +34,14 @@ out vec3 vColor;
 out float vDist;
 void main() {
     vec3 pos = aPos * aScale + aOffset;
-    // Gentle wind sway, only where uSway > 0 (grass). Sway grows with height.
-    pos.x += sin(uTime * 1.4 + aOffset.x * 0.6 + aOffset.z * 0.4)
-             * 0.05 * uSway * max(aPos.y, 0.0);
+    // Wind gusts: a slow travelling gust wave modulates a faster ripple.
+    // Sway grows with height, so grass tips wave and tree canopies shiver.
+    float gust = sin(uTime * 0.9 + aOffset.x * 0.15 + aOffset.z * 0.12) * 0.5 + 0.5;
+    float w = sin(uTime * 1.6 + aOffset.x * 0.6 + aOffset.z * 0.4) * 0.6
+            + sin(uTime * 0.7 + aOffset.z * 0.23) * 0.4;
+    pos.x += w * (0.04 + 0.06 * gust) * uSway * max(aPos.y, 0.0);
+    pos.z += cos(uTime * 1.1 + aOffset.x * 0.5 + aOffset.z * 0.3)
+             * 0.02 * uSway * max(aPos.y, 0.0);
     vec4 wp = uModel * vec4(pos, 1.0);
     vec3 n = normalize(mat3(uModel) * aNormal);
     float diff = max(dot(n, normalize(uSunDir)), 0.0);
@@ -127,18 +132,51 @@ void main() {
     private const val SKY_FRAG = """#version 300 es
 precision mediump float;
 uniform vec3 uZenith;
+uniform vec3 uMid;
 uniform vec3 uHorizon;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
+uniform vec3 uWarm;
 in vec3 vDir;
 out vec4 fragColor;
 void main() {
     vec3 d = normalize(vDir);
     float t = clamp(d.y, 0.0, 1.0);
-    vec3 col = mix(uHorizon, uZenith, pow(t, 0.75));
+    // Three-stop gradient: zenith -> mid -> horizon, plus a pale haze band
+    // right at the horizon so the mountains melt into the sky.
+    vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.25, t));
+    col = mix(col, uZenith, smoothstep(0.2, 0.75, t));
+    col += uHorizon * pow(1.0 - abs(d.y), 6.0) * 0.25;
+    // Warm golden tint on the sun side of the sky.
+    vec3 flatD = normalize(vec3(d.x, 0.0, d.z));
+    vec3 flatS = normalize(vec3(uSunDir.x, 0.0, uSunDir.z));
+    col += uWarm * pow(max(dot(flatD, flatS), 0.0), 3.0) * (1.0 - t) * 0.6;
     float s = max(dot(d, normalize(uSunDir)), 0.0);
     col += uSunColor * (pow(s, 90.0) * 0.9 + pow(s, 8.0) * 0.18);
     fragColor = vec4(col, 1.0);
+}
+"""
+
+    // ---- Blit program: copy the FBO texture to a surface (screen or
+    // video encoder) with a fade factor. Fullscreen triangle strip. ----
+    private const val BLIT_VERT = """#version 300 es
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUV;
+out vec2 vUV;
+void main() {
+    vUV = aUV;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+    private const val BLIT_FRAG = """#version 300 es
+precision mediump float;
+uniform sampler2D uTexture;
+uniform float uFade;
+in vec2 vUV;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(texture(uTexture, vUV).rgb * uFade, 1.0);
 }
 """
 
@@ -195,6 +233,11 @@ void main() {
 
     fun sky(): Program? = build(
         SKY_VERT, SKY_FRAG,
-        arrayOf("uMVP", "uZenith", "uHorizon", "uSunDir", "uSunColor")
+        arrayOf("uMVP", "uZenith", "uMid", "uHorizon", "uSunDir", "uSunColor", "uWarm")
+    )
+
+    fun blit(): Program? = build(
+        BLIT_VERT, BLIT_FRAG,
+        arrayOf("uTexture", "uFade")
     )
 }

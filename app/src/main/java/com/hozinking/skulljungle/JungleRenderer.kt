@@ -1,13 +1,17 @@
 package com.hozinking.skulljungle
 
+import android.opengl.EGL14
+import android.opengl.EGLExt
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.view.Surface
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.atan2
 import kotlin.math.asin
 import kotlin.math.cos
+import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -18,48 +22,67 @@ import kotlin.math.sqrt
  * greybox checker terrain -> abstract grey shapes -> morph to jungle ->
  * skull statue reveal -> three horsemen -> dark moody fog. Dragging the
  * screen pauses the cinematic and switches to orbit control; pinch zooms.
+ * Tour mode orbits the scene automatically; animals (birds, butterflies,
+ * deer) live in the jungle phase.
+ *
+ * Recording: the scene is rendered into an FBO, so a video is just the
+ * same texture blitted to a MediaRecorder surface through the same GL
+ * context (EGL14 surface switch) — no readback, no extra render pass.
  *
  * Performance (the point of this app):
- *  - ~14 draw calls total; trees/grass/flowers/clouds are instanced
- *    (glDrawElementsInstanced), so 7000 grass blades cost one call.
+ *  - ~30 draw calls total; trees/grass/flowers/clouds are instanced
+ *    (glDrawElementsInstanced), so 9000 grass blades cost one call.
  *  - Grass/trees are split into spatial chunks; each chunk's bounding
  *    sphere is tested against the 6 frustum planes every frame, and
  *    off-screen chunks are skipped entirely.
  *  - Quality Low/Med/High changes the offscreen render resolution via
  *    an FBO (glBlitFramebuffer upscales to the screen) plus instance
  *    counts — no shader recompiles, no mesh rebuilds.
+ *  - Target FPS 60/90/120: the display mode is requested by the
+ *    Activity; if the frame-time EMA blows the budget for 2 s, quality
+ *    drops one notch automatically (reported via [onAutoQuality]).
  *  - Zero allocation inside onDrawFrame: every matrix, plane and
  *    staging array is a reused field.
  */
 class JungleRenderer(
     private val onFps: (Int) -> Unit,
-    private val onFade: (Float) -> Unit
+    private val onFade: (Float) -> Unit,
+    private val onAutoQuality: (Quality) -> Unit = {},
+    private val onRecordEvent: (RecordEvent) -> Unit = {}
 ) : GLSurfaceView.Renderer {
+
+    enum class RecordEvent { STARTED, STOPPED, FAILED }
 
     enum class Quality(
         val renderScale: Float, val trees: Int, val grass: Int,
         val flowers: Int, val clouds: Int
     ) {
-        LOW(0.60f, 48, 1500, 180, 5),
-        MEDIUM(0.80f, 90, 3500, 450, 8),
-        HIGH(1.00f, 150, 7000, 900, 12)
+        LOW(0.60f, 64, 2000, 240, 8),
+        MEDIUM(0.80f, 120, 4500, 600, 10),
+        HIGH(1.00f, 200, 9000, 1200, 16)
     }
 
     companion object {
         const val LOOP = 12f
-        private val SUN_DIR = floatArrayOf(0.45f, 0.80f, 0.35f)
+        const val REC_WIDTH = 1280
+        const val REC_HEIGHT = 720
+        const val REC_FPS = 30
     }
 
     // ---- Public state (driven by the Activity) ----
     @Volatile var playing = true
     @Volatile var speed = 1f
     @Volatile var quality = Quality.MEDIUM
+    @Volatile var tour = false
+    @Volatile var targetFps = 60
 
     // ---- Timeline / camera ----
     private var time = 0f
     private var morph = 0f
     private var dark = 0f
     private var cloudClock = 0f // never wraps, so cloud drift has no pop at loop
+    private var tourYaw = 0f
+    private var animalClock = 0f // never wraps, animals keep moving across loops
 
     private data class Key(val t: Float, val px: Float, val py: Float, val pz: Float,
                            val lx: Float, val ly: Float, val lz: Float)
@@ -93,14 +116,19 @@ class JungleRenderer(
     private val ambient = FloatArray(3)
     private val fogColor = FloatArray(3)
     private val zenith = FloatArray(3)
+    private val midSky = FloatArray(3)
     private val horizon = FloatArray(3)
+    private val warmSky = FloatArray(3)
+    private val tmpColor = FloatArray(3)
 
     // ---- GL objects ----
     private var lit: Shaders.Program? = null
     private var terrainProg: Shaders.Program? = null
     private var skyProg: Shaders.Program? = null
+    private var blitProg: Shaders.Program? = null
     private var terrainMesh: GlMesh? = null
     private var skyMesh: GlMesh? = null
+    private var mountainsMesh: GlMesh? = null
     private var skullMesh: GlMesh? = null
     private var figureMesh: GlMesh? = null
     private var greySphereMesh: GlMesh? = null
@@ -109,6 +137,10 @@ class JungleRenderer(
     private var horsemanMesh: GlMesh? = null
     private var cloudMesh: GlMesh? = null
     private var flowerMesh: GlMesh? = null
+    private var birdMesh: GlMesh? = null
+    private var butterflyMesh: GlMesh? = null
+    private var deerStagMesh: GlMesh? = null
+    private var deerDoeMesh: GlMesh? = null
 
     private class Chunk(val mesh: GlMesh, val cx: Float, val cy: Float, val cz: Float,
                         val r: Float, val count: Int)
@@ -118,8 +150,33 @@ class JungleRenderer(
     // Per-frame instance updates (horsemen bob, cloud drift) — reused arrays.
     private val horseBase = FloatArray(3 * 7)
     private val horseNow = FloatArray(3 * 7)
-    private val cloudBase = FloatArray(12 * 7)
-    private val cloudNow = FloatArray(12 * 7)
+    private val cloudBase = FloatArray(16 * 7)
+    private val cloudNow = FloatArray(16 * 7)
+
+    // Animal flight paths — computed once, never reallocated per frame.
+    private val birds = Scene.birds()
+    private val butterflies = Scene.butterflySpots()
+    private val deer = Scene.deer()
+
+    // ---- Target FPS: frame-time EMA + automatic quality drop ----
+    private var frameEma = 1f / 60f
+    private var overBudgetSecs = 0f
+
+    // ---- Video recording (MediaRecorder surface via EGL14) ----
+    @Volatile var recordSurface: Surface? = null // set by requestStartRecording
+    @Volatile var recordStopRequested = false
+    @Volatile var recordAbort = false // Activity is tearing down; clean up silently
+    var recordFailure = ""
+        private set
+    private var recording = false
+    private var encDisplay: android.opengl.EGLDisplay? = null
+    private var encSurface: android.opengl.EGLSurface? = null
+    private var blitVao = 0
+    private var blitVbo = 0
+    private var recStartNanos = 0L
+    private var recElapsed = 0f
+    private var lastSubmitNanos = 0L
+    private var visibleFade = 1f
 
     // ---- FBO for resolution scaling ----
     private var fbo = 0
@@ -146,37 +203,60 @@ class JungleRenderer(
         GLES30.glClearColor(0.6f, 0.7f, 0.84f, 1f)
         fbo = 0 // GL objects are gone after a context loss; rebuild lazily.
         fboW = 0; fboH = 0
+        // Any in-flight recording is dead with the old context.
+        recording = false
+        recordSurface = null
+        recordStopRequested = false
+        encSurface = null
+        encDisplay = null
+        blitVao = 0; blitVbo = 0
 
         lit = Shaders.lit()
         terrainProg = Shaders.terrain()
         skyProg = Shaders.sky()
+        blitProg = Shaders.blit()
 
         terrainMesh = GlMesh.upload(Scene.buildTerrain())
         skyMesh = GlMesh.upload(Scene.buildSkyDome())
+        mountainsMesh = GlMesh.upload(Scene.buildMountains())
         skullMesh = GlMesh.upload(Scene.buildSkull())
         figureMesh = GlMesh.upload(Scene.buildFigure())
         greySphereMesh = GlMesh.upload(Scene.buildGreySphere())
         greyPillarMesh = GlMesh.upload(Scene.buildGreyPillar())
         greyBlockMesh = GlMesh.upload(Scene.buildGreyBlock())
         horsemanMesh = GlMesh.upload(Scene.buildHorseman(), Scene.packInstances(Scene.horsemen()))
-        cloudMesh = GlMesh.upload(Scene.buildCloud(), Scene.packInstances(Scene.cloudPlacements(12)))
-        flowerMesh = GlMesh.upload(Scene.buildFlower(), Scene.packInstances(Scene.flowerPlacements(900)))
+        cloudMesh = GlMesh.upload(Scene.buildCloud(), Scene.packInstances(Scene.cloudPlacements(16)))
+        flowerMesh = GlMesh.upload(Scene.buildFlower(), Scene.packInstances(Scene.flowerPlacements(1200)))
+        birdMesh = GlMesh.upload(Scene.buildBird())
+        butterflyMesh = GlMesh.upload(Scene.buildButterfly())
+        deerStagMesh = GlMesh.upload(Scene.buildDeer(true))
+        deerDoeMesh = GlMesh.upload(Scene.buildDeer(false))
 
-        // Trees: 2 chunks split by x sign. Grass: 4 chunks by quadrant.
+        // Trees: 4 chunks by quadrant. Grass: 8 chunks by quadrant x near/far.
         treeChunks.clear()
-        val trees = Scene.treePlacements(150)
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x < 0f })
-        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x >= 0f })
+        val trees = Scene.treePlacements(200)
+        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x < 0f && it.z < -8f })
+        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x >= 0f && it.z < -8f })
+        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x < 0f && it.z >= -8f })
+        treeChunks += makeChunk(Scene.buildTree(), trees.filter { it.x >= 0f && it.z >= -8f })
         grassChunks.clear()
-        val grass = Scene.grassPlacements(7000)
-        grassChunks += makeChunk(Scene.buildGrass(), grass.filter { it.x < 0f && it.z < -8f })
-        grassChunks += makeChunk(Scene.buildGrass(), grass.filter { it.x >= 0f && it.z < -8f })
-        grassChunks += makeChunk(Scene.buildGrass(), grass.filter { it.x < 0f && it.z >= -8f })
-        grassChunks += makeChunk(Scene.buildGrass(), grass.filter { it.x >= 0f && it.z >= -8f })
+        val grass = Scene.grassPlacements(9000)
+        for (sx in booleanArrayOf(true, false)) {
+            for (sz in booleanArrayOf(true, false)) {
+                for (near in booleanArrayOf(true, false)) {
+                    grassChunks += makeChunk(Scene.buildGrass(), grass.filter {
+                        (it.x < 0f) == sx && (it.z < -8f) == sz &&
+                            (dist2(it.x, it.z + 8f) < 55f * 55f) == near
+                    })
+                }
+            }
+        }
 
         Scene.packInstances(Scene.horsemen()).copyInto(horseBase)
-        Scene.packInstances(Scene.cloudPlacements(12)).copyInto(cloudBase)
+        Scene.packInstances(Scene.cloudPlacements(16)).copyInto(cloudBase)
     }
+
+    private fun dist2(x: Float, z: Float) = x * x + z * z
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         surfW = width
@@ -188,8 +268,9 @@ class JungleRenderer(
         val now = System.nanoTime()
         val dt = if (lastNanos == 0L) 0.016f else ((now - lastNanos) / 1e9f).coerceIn(0.001f, 0.05f)
         lastNanos = now
+        trackFrameTime(dt)
         updateTimeline(dt)
-        updateCamera()
+        updateCamera(dt)
         updateLighting()
 
         val rw = (surfW * quality.renderScale).toInt().coerceAtLeast(2)
@@ -210,6 +291,7 @@ class JungleRenderer(
         extractFrustum()
 
         drawSky()
+        drawMountains()
         drawTerrain()
         drawGreyShapes()
         drawSkull()
@@ -219,6 +301,7 @@ class JungleRenderer(
         drawHorsemen()
         drawFigure()
         drawClouds()
+        drawAnimals()
 
         // ---- Upscale the FBO to the screen ----
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, fbo)
@@ -228,6 +311,9 @@ class JungleRenderer(
             GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
+        // ---- Video recording: same FBO texture, second surface ----
+        handleRecordFrame(dt, now)
+
         // ---- FPS + loop fade (throttled callbacks) ----
         fpsFrames++
         fpsAccum += dt
@@ -236,15 +322,49 @@ class JungleRenderer(
             fpsFrames = 0
             fpsAccum = 0f
         }
-        val visible = minOf(
+        visibleFade = minOf(
             Scene.smoothstep(0f, 0.7f, time),
             1f - Scene.smoothstep(11.3f, 12f, time)
         )
-        val fade = 1f - visible
+        val fade = 1f - visibleFade
         if (kotlin.math.abs(fade - lastFadeSent) > 0.02f) {
             lastFadeSent = fade
             onFade(fade)
         }
+    }
+
+    /** Frame-time EMA vs the target-FPS budget; drop quality if it blows. */
+    private fun trackFrameTime(dt: Float) {
+        frameEma = frameEma * 0.95f + dt * 0.05f
+        if (targetFps <= 60) {
+            overBudgetSecs = 0f
+            return
+        }
+        val budget = 1f / targetFps
+        if (frameEma > budget * 1.12f) {
+            overBudgetSecs += dt
+            if (overBudgetSecs > 2f) {
+                overBudgetSecs = 0f
+                frameEma = budget
+                val next = when (quality) {
+                    Quality.HIGH -> Quality.MEDIUM
+                    Quality.MEDIUM -> Quality.LOW
+                    Quality.LOW -> null
+                }
+                if (next != null) {
+                    quality = next
+                    onAutoQuality(next)
+                }
+            }
+        } else {
+            overBudgetSecs = 0f
+        }
+    }
+
+    /** Called when the user changes target FPS or quality: restart the watch. */
+    fun resetAutoQuality() {
+        frameEma = 1f / targetFps.coerceAtLeast(1)
+        overBudgetSecs = 0f
     }
 
     // ================= Timeline / camera / lighting =================
@@ -254,12 +374,26 @@ class JungleRenderer(
             time += dt * speed
             if (time >= LOOP) time -= LOOP
             cloudClock += dt * speed
+            animalClock += dt * speed
         }
         morph = Scene.smoothstep(3.5f, 6f, time)
         dark = Scene.smoothstep(9.5f, 12f, time)
     }
 
-    private fun updateCamera() {
+    private fun updateCamera(dt: Float) {
+        if (tour) {
+            // Slow cinematic orbit: ~45 s per revolution, gentle height swell.
+            tourYaw += dt * (2f * PI.toFloat() / 45f)
+            val r = 30f + 5f * sin(animalClock * 0.10f)
+            val h = 9f + 3f * sin(animalClock * 0.07f)
+            camPos[0] = sin(tourYaw) * r
+            camPos[1] = h
+            camPos[2] = -10f + cos(tourYaw) * r
+            camLook[0] = 0f
+            camLook[1] = 4.5f
+            camLook[2] = -12f
+            return
+        }
         if (playing) {
             // Find the keyframe segment and smoothstep between the two keys.
             var i = 0
@@ -286,16 +420,24 @@ class JungleRenderer(
     }
 
     private fun updateLighting() {
-        // Sun direction, normalised once per frame.
-        val len = sqrt(SUN_DIR[0] * SUN_DIR[0] + SUN_DIR[1] * SUN_DIR[1] + SUN_DIR[2] * SUN_DIR[2])
-        sunDirN[0] = SUN_DIR[0] / len
-        sunDirN[1] = SUN_DIR[1] / len
-        sunDirN[2] = SUN_DIR[2] / len
-        lerp3(sunColor, floatArrayOf(1.05f, 0.98f, 0.88f), floatArrayOf(0.42f, 0.48f, 0.68f), dark)
+        // The sun drifts across the sky over the loop: warm gold in the
+        // morning, neutral at noon, warm dusk before the dark finale.
+        val az = -0.2f + (time / LOOP) * 0.45f
+        val el = 0.85f
+        val ce = cos(el)
+        sunDirN[0] = sin(az) * ce
+        sunDirN[1] = sin(el)
+        sunDirN[2] = cos(az) * ce
+        lerp3(tmpColor, floatArrayOf(1.10f, 0.82f, 0.55f), floatArrayOf(1.05f, 0.98f, 0.88f),
+            Scene.smoothstep(2f, 5f, time))
+        lerp3(sunColor, tmpColor, floatArrayOf(1.00f, 0.68f, 0.42f), Scene.smoothstep(7f, 9.5f, time))
+        lerp3(sunColor, sunColor, floatArrayOf(0.42f, 0.48f, 0.68f), dark)
         lerp3(ambient, floatArrayOf(0.34f, 0.37f, 0.42f), floatArrayOf(0.13f, 0.14f, 0.19f), dark)
         lerp3(fogColor, floatArrayOf(0.60f, 0.70f, 0.84f), floatArrayOf(0.07f, 0.08f, 0.11f), dark)
         lerp3(zenith, floatArrayOf(0.22f, 0.48f, 0.86f), floatArrayOf(0.04f, 0.05f, 0.09f), dark)
+        lerp3(midSky, floatArrayOf(0.48f, 0.66f, 0.88f), floatArrayOf(0.08f, 0.09f, 0.14f), dark)
         lerp3(horizon, floatArrayOf(0.74f, 0.82f, 0.92f), floatArrayOf(0.15f, 0.13f, 0.17f), dark)
+        lerp3(warmSky, floatArrayOf(0.55f, 0.35f, 0.12f), floatArrayOf(0.02f, 0.02f, 0.03f), dark)
     }
 
     private fun lerp3(out: FloatArray, a: FloatArray, b: FloatArray, t: Float) {
@@ -308,12 +450,23 @@ class JungleRenderer(
 
     /** First drag switches from cinematic to orbit; later drags orbit. */
     fun onUserDrag(dx: Float, dy: Float) {
+        if (tour) {
+            // Leave tour mode and seed the orbit from the current camera.
+            tour = false
+            val ox = camPos[0] - orbitTarget[0]
+            val oy = camPos[1] - orbitTarget[1]
+            val oz = camPos[2] - orbitTarget[2]
+            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 70f)
+            orbitYaw = atan2(ox, oz)
+            orbitPitch = asin((oy / orbitRadius).coerceIn(-1f, 1f))
+            playing = false
+        }
         if (playing) {
             // Seed the orbit from the current cinematic camera.
             val ox = camPos[0] - orbitTarget[0]
             val oy = camPos[1] - orbitTarget[1]
             val oz = camPos[2] - orbitTarget[2]
-            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 48f)
+            orbitRadius = sqrt(ox * ox + oy * oy + oz * oz).coerceIn(8f, 70f)
             orbitYaw = atan2(ox, oz)
             orbitPitch = asin((oy / orbitRadius).coerceIn(-1f, 1f))
             playing = false
@@ -323,8 +476,29 @@ class JungleRenderer(
     }
 
     fun onUserPinch(factor: Float) {
-        if (playing) onUserDrag(0f, 0f) // same switch as a drag
-        orbitRadius = (orbitRadius / factor).coerceIn(8f, 48f)
+        if (playing || tour) onUserDrag(0f, 0f) // same switch as a drag
+        orbitRadius = (orbitRadius / factor).coerceIn(8f, 70f)
+    }
+
+    /** Start recording the 12 s loop to [surface] (from MediaRecorder). */
+    fun requestStartRecording(surface: Surface) {
+        if (recording) return
+        time = 0f
+        playing = true
+        recordSurface = surface
+        recordStopRequested = false
+        recordAbort = false
+    }
+
+    /** Stop recording after the current frame (or immediately if aborting). */
+    fun requestStopRecording() {
+        recordStopRequested = true
+    }
+
+    /** The Activity is going away: drop the recording silently, no callback. */
+    fun abortRecording() {
+        recordAbort = true
+        recordStopRequested = true
     }
 
     // ================= Frustum culling =================
@@ -442,9 +616,11 @@ class JungleRenderer(
         Matrix.multiplyMM(mMVP, 0, mVP, 0, mModel, 0)
         GLES30.glUniformMatrix4fv(p.u("uMVP"), 1, false, mMVP, 0)
         GLES30.glUniform3f(p.u("uZenith"), zenith[0], zenith[1], zenith[2])
+        GLES30.glUniform3f(p.u("uMid"), midSky[0], midSky[1], midSky[2])
         GLES30.glUniform3f(p.u("uHorizon"), horizon[0], horizon[1], horizon[2])
         GLES30.glUniform3f(p.u("uSunDir"), sunDirN[0], sunDirN[1], sunDirN[2])
         GLES30.glUniform3f(p.u("uSunColor"), sunColor[0], sunColor[1], sunColor[2])
+        GLES30.glUniform3f(p.u("uWarm"), warmSky[0], warmSky[1], warmSky[2])
         GLES30.glDepthMask(false)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
         // The dome is pinned to the far plane (depth exactly 1.0), so the
@@ -454,6 +630,12 @@ class JungleRenderer(
         GLES30.glDepthFunc(GLES30.GL_LESS)
         GLES30.glEnable(GLES30.GL_CULL_FACE)
         GLES30.glDepthMask(true)
+    }
+
+    private fun drawMountains() {
+        identity(mModel)
+        useLit(mModel, 0f)
+        mountainsMesh?.draw()
     }
 
     private fun drawTerrain() {
@@ -514,10 +696,10 @@ class JungleRenderer(
 
     private fun drawTrees() {
         identity(mModel)
-        useLit(mModel, 0f)
+        useLit(mModel, 0.25f) // canopies shiver gently in the wind
         for (c in treeChunks) {
             if (!sphereVisible(c.cx, c.cy, c.cz, c.r)) continue
-            c.mesh.drawInstanced(minOf(c.count, quality.trees / 2 + 1))
+            c.mesh.drawInstanced(minOf(c.count, quality.trees / 4 + 1))
         }
     }
 
@@ -527,7 +709,7 @@ class JungleRenderer(
         val grow = morph
         for (c in grassChunks) {
             if (!sphereVisible(c.cx, c.cy, c.cz, c.r)) continue
-            c.mesh.drawInstanced(((minOf(c.count, quality.grass / 4 + 1)).toFloat() * grow).toInt())
+            c.mesh.drawInstanced(((minOf(c.count, quality.grass / 8 + 1)).toFloat() * grow).toInt())
         }
     }
 
@@ -569,22 +751,225 @@ class JungleRenderer(
     }
 
     private fun drawClouds() {
-        // Drift +x, wrap around; instance buffer rewritten every frame.
+        // Drift +x, wrap around; low layer drifts slower than the high one.
+        // Instance buffer rewritten every frame.
         for (i in 0 until quality.clouds) {
             val o = i * 7
-            var x = cloudBase[o] + cloudClock * 0.5f
-            x = ((x + 60f) % 120f + 120f) % 120f - 60f
+            val drift = if (cloudBase[o + 1] < 24f) 0.3f else 0.5f
+            var x = cloudBase[o] + cloudClock * drift
+            x = ((x + 95f) % 190f + 190f) % 190f - 95f
             cloudNow[o] = x
             cloudNow[o + 1] = cloudBase[o + 1]
             cloudNow[o + 2] = cloudBase[o + 2]
             cloudNow[o + 3] = cloudBase[o + 3]
-            cloudNow[o + 4] = 1f
-            cloudNow[o + 5] = 1f
-            cloudNow[o + 6] = 1f
+            cloudNow[o + 4] = cloudBase[o + 4]
+            cloudNow[o + 5] = cloudBase[o + 5]
+            cloudNow[o + 6] = cloudBase[o + 6]
         }
         cloudMesh?.updateInstances(cloudNow)
         identity(mModel)
         useLit(mModel, 0f)
         cloudMesh?.drawInstanced(quality.clouds)
+    }
+
+    /** Birds, butterflies and deer — only once the jungle has morphed in. */
+    private fun drawAnimals() {
+        val s = Scene.smoothstep(0.3f, 0.8f, morph)
+        if (s <= 0.01f) return
+        val t = animalClock
+        // Birds: circling high above, banked into the turn.
+        for (b in birds) {
+            val a = b.phase + t * b.speed
+            val x = cos(a) * b.radius
+            val z = -10f + sin(a) * b.radius
+            val y = b.height + sin(t * 0.7f + b.phase) * 0.8f
+            val yaw = Math.toDegrees(atan2(-sin(a).toDouble(), cos(a).toDouble())).toFloat()
+            identity(mModel)
+            Matrix.translateM(mModel, 0, x, y, z)
+            Matrix.rotateM(mModel, 0, yaw, 0f, 1f, 0f)
+            Matrix.rotateM(mModel, 0, 14f, 0f, 0f, 1f) // bank
+            Matrix.scaleM(mModel, 0, b.scale * s, b.scale * s, b.scale * s)
+            useLit(mModel, 0f)
+            birdMesh?.draw()
+        }
+        // Butterflies: fluttering over the flower field.
+        for ((i, p) in butterflies.withIndex()) {
+            val seed = i * 1.7f
+            val x = p.x + sin(t * 0.9f + seed) * 1.2f
+            val y = p.y + sin(t * 1.7f + seed * 2f) * 0.4f
+            val z = p.z + cos(t * 0.7f + seed) * 1.2f
+            val yaw = sin(t * 1.3f + seed) * 50f
+            identity(mModel)
+            Matrix.translateM(mModel, 0, x, y, z)
+            Matrix.rotateM(mModel, 0, yaw, 0f, 1f, 0f)
+            Matrix.scaleM(mModel, 0, s, s, s)
+            useLit(mModel, 0f)
+            butterflyMesh?.draw()
+        }
+        // Deer: walking a slow loop around the clearing, gentle bob.
+        for (d in deer) {
+            val a = d.phase + t * d.speed
+            val x = cos(a) * d.radius
+            val z = -6f + sin(a) * d.radius
+            val y = Scene.heightAt(x, z) + kotlin.math.abs(sin(t * 2.2f + d.phase)) * 0.06f
+            val yaw = Math.toDegrees(atan2(-sin(a).toDouble(), cos(a).toDouble())).toFloat()
+            identity(mModel)
+            Matrix.translateM(mModel, 0, x, y, z)
+            Matrix.rotateM(mModel, 0, yaw, 0f, 1f, 0f)
+            Matrix.scaleM(mModel, 0, d.scale * s, d.scale * s, d.scale * s)
+            useLit(mModel, 0f)
+            (if (d.antlers) deerStagMesh else deerDoeMesh)?.draw()
+        }
+    }
+
+    // ================= Video recording =================
+
+    /**
+     * Runs on the GL thread, after the frame is on screen. The encoder
+     * surface shares this thread's EGL context: EGL14 sees the same
+     * native context GLSurfaceView made current via EGL10, so the FBO
+     * texture can be blitted to the encoder with no copy and no readback.
+     */
+    private fun handleRecordFrame(dt: Float, nowNanos: Long) {
+        if (recordAbort) {
+            // Activity tore down: drop everything silently. The EGL
+            // surface is left for context-loss cleanup; never touch it.
+            recording = false
+            recordSurface = null
+            recordStopRequested = false
+            recordAbort = false
+            return
+        }
+        val pending = recordSurface
+        if (!recording && pending != null) {
+            recordSurface = null
+            if (startEncoder(pending)) {
+                recording = true
+                recStartNanos = nowNanos
+                recElapsed = 0f
+                lastSubmitNanos = 0L
+                onRecordEvent(RecordEvent.STARTED)
+            } else {
+                onRecordEvent(RecordEvent.FAILED)
+            }
+            return
+        }
+        if (!recording) return
+        recElapsed += dt
+        if (recElapsed >= LOOP || recordStopRequested) {
+            finishRecording()
+            onRecordEvent(RecordEvent.STOPPED)
+            return
+        }
+        // Throttle to REC_FPS; the presentation timestamp keeps speed true.
+        if (nowNanos - lastSubmitNanos < 1_000_000_000L / REC_FPS) return
+        submitRecordFrame(nowNanos)
+    }
+
+    private fun startEncoder(surface: Surface): Boolean {
+        val display = EGL14.eglGetCurrentDisplay()
+        if (display === EGL14.EGL_NO_DISPLAY) {
+            recordFailure = "tidak ada display EGL"
+            return false
+        }
+        val config = chooseEncoderConfig(display) ?: run {
+            recordFailure = "tidak ada config EGL untuk encoder"
+            return false
+        }
+        val enc = EGL14.eglCreateWindowSurface(display, config, surface, null, 0)
+        if (enc === EGL14.EGL_NO_SURFACE) {
+            recordFailure = "gagal membuat surface encoder"
+            return false
+        }
+        if (!ensureBlit()) {
+            EGL14.eglDestroySurface(display, enc)
+            recordFailure = "gagal menyiapkan program blit"
+            return false
+        }
+        encDisplay = display
+        encSurface = enc
+        return true
+    }
+
+    private fun chooseEncoderConfig(display: android.opengl.EGLDisplay): android.opengl.EGLConfig? {
+        val attribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 24,
+            EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+        val count = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0)) return null
+        return if (count[0] > 0) configs[0] else null
+    }
+
+    /** Fullscreen-quad VAO for the blit program; created once, GL thread. */
+    private fun ensureBlit(): Boolean {
+        if (blitProg == null) return false
+        if (blitVao != 0) return true
+        val verts = floatArrayOf(
+            -1f, -1f, 0f, 0f,
+            1f, -1f, 1f, 0f,
+            -1f, 1f, 0f, 1f,
+            1f, 1f, 1f, 1f
+        )
+        val vaoArr = IntArray(1)
+        val vboArr = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaoArr, 0)
+        GLES30.glGenBuffers(1, vboArr, 0)
+        blitVao = vaoArr[0]; blitVbo = vboArr[0]
+        GLES30.glBindVertexArray(blitVao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, blitVbo)
+        val vb = java.nio.ByteBuffer.allocateDirect(verts.size * 4)
+            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+        vb.put(verts).position(0)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.size * 4, vb, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        return true
+    }
+
+    private fun submitRecordFrame(nowNanos: Long) {
+        val display = encDisplay ?: return
+        val enc = encSurface ?: return
+        val p = blitProg ?: return
+        val ctx = EGL14.eglGetCurrentContext()
+        val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        if (!EGL14.eglMakeCurrent(display, enc, enc, ctx)) return
+        GLES30.glViewport(0, 0, REC_WIDTH, REC_HEIGHT)
+        GLES30.glUseProgram(p.id)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex)
+        GLES30.glUniform1i(p.u("uTexture"), 0)
+        GLES30.glUniform1f(p.u("uFade"), visibleFade)
+        GLES30.glBindVertexArray(blitVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+        EGLExt.eglPresentationTimeANDROID(display, enc, nowNanos - recStartNanos)
+        EGL14.eglSwapBuffers(display, enc)
+        EGL14.eglMakeCurrent(display, prevDraw, prevRead, ctx)
+        lastSubmitNanos = nowNanos
+    }
+
+    private fun finishRecording() {
+        val display = encDisplay
+        val enc = encSurface
+        if (display != null && enc != null) {
+            EGL14.eglDestroySurface(display, enc)
+        }
+        encDisplay = null
+        encSurface = null
+        recording = false
+        recordStopRequested = false
     }
 }

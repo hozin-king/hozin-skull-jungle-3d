@@ -8,6 +8,15 @@
     <string name="quality_low">Rendah</string>
     <string name="quality_med">Sedang</string>
     <string name="quality_high">Tinggi</string>
+    <string name="tour">Tour</string>
+    <string name="record">● Rekam</string>
+    <string name="stop_record">■ Stop</string>
+    <string name="fps_target_format">%1$d FPS</string>
+    <string name="rec_started">Merekam… video 12 detik, berhenti sendiri di akhir loop</string>
+    <string name="rec_saved">Video tersimpan: %1$s</string>
+    <string name="rec_failed">Gagal merekam: %1$s</string>
+    <string name="rec_failed_empty">Rekaman gagal — tidak ada frame yang tersimpan</string>
+    <string name="auto_quality">Kualitas diturunkan ke %1$s biar FPS kejaga</string>
     <string name="splash_subtitle">Hutan purba • Patung tengkorak raksasa • Tiga penunggang kuda</string>
     <string name="splash_tap">Ketuk untuk memulai</string>
 </resources>

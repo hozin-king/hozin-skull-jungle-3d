@@ -71,13 +71,13 @@ object Scene {
         val n1 = noise2(x * 0.045f + 7.3f, z * 0.045f + 2.9f)
         val n2 = noise2(x * 0.13f + 1.7f, z * 0.13f + 8.4f)
         val d = sqrt(x * x + z * z)
-        val edge = 1f + smoothstep(30f, 55f, d) * 1.2f
+        val edge = 1f + smoothstep(50f, 95f, d) * 1.2f
         return ((n1 - 0.5f) * 3.2f + (n2 - 0.5f) * 1.1f) * edge
     }
 
     // ---- Terrain ----
-    const val TERRAIN_SIZE = 120f
-    const val TERRAIN_SEGS = 96
+    const val TERRAIN_SIZE = 200f
+    const val TERRAIN_SEGS = 128
 
     fun buildTerrain(): MeshData {
         val b = MeshBuilder()
@@ -113,13 +113,14 @@ object Scene {
         return b.build()
     }
 
-    // ---- Trees: trunk + 3 foliage blobs, one merged mesh, instanced. ----
+    // ---- Trees: trunk + 4 foliage blobs, one merged mesh, instanced. ----
     fun buildTree(): MeshData {
         val b = MeshBuilder()
         b.cylinder(0f, 1.1f, 0f, 0.16f, 0.26f, 2.2f, TRUNK, sides = 5)
         b.sphere(0f, 2.9f, 0f, 1.25f, 1.0f, 1.25f, LEAF, 7, 9)
         b.sphere(-0.7f, 2.3f, 0.3f, 0.85f, 0.7f, 0.85f, LEAF_DARK, 6, 8)
         b.sphere(0.7f, 2.4f, -0.3f, 0.9f, 0.75f, 0.9f, LEAF_LIGHT, 6, 8)
+        b.sphere(0f, 3.7f, 0f, 0.7f, 0.6f, 0.7f, LEAF_LIGHT, 6, 8)
         return b.build()
     }
 
@@ -243,10 +244,87 @@ object Scene {
         return b.build()
     }
 
-    // ---- Cloud puff: flattened white sphere, instanced. ----
+    // ---- Cloud puff: 3 overlapping flattened spheres, instanced. ----
     fun buildCloud(): MeshData {
         val b = MeshBuilder()
         b.sphere(0f, 0f, 0f, 1f, 0.45f, 1f, CLOUD, 7, 10)
+        b.sphere(-0.8f, -0.05f, 0.1f, 0.7f, 0.32f, 0.7f, CLOUD, 6, 8)
+        b.sphere(0.8f, -0.05f, -0.1f, 0.75f, 0.34f, 0.75f, CLOUD, 6, 8)
+        return b.build()
+    }
+
+    // ---- Distant mountain ridge: one ring of big hazy triangles. ----
+    fun buildMountains(): MeshData {
+        val b = MeshBuilder()
+        val ridge = floatArrayOf(0.42f, 0.52f, 0.58f)
+        val ridgeDark = floatArrayOf(0.34f, 0.44f, 0.50f)
+        val n = 22
+        for (i in 0 until n) {
+            val a0 = i.toFloat() / n * 2f * PI.toFloat()
+            val a1 = (i + 1).toFloat() / n * 2f * PI.toFloat()
+            val r0 = 150f + noise2(i * 0.7f, 3.1f) * 40f
+            val r1 = 150f + noise2((i + 1) * 0.7f, 3.1f) * 40f
+            val h = 26f + noise2(i * 1.3f, 7.7f) * 30f
+            val am = (a0 + a1) / 2f
+            val rm = (r0 + r1) / 2f
+            val x0 = cos(a0) * r0; val z0 = -10f + sin(a0) * r0
+            val x1 = cos(a1) * r1; val z1 = -10f + sin(a1) * r1
+            val xm = cos(am) * rm; val zm = -10f + sin(am) * rm
+            // Normal points back towards the scene centre, slightly up.
+            val nl = sqrt(1f + 0.25f * 0.25f)
+            val nx = -cos(am) / nl; val ny = 0.25f / nl; val nz = -sin(am) / nl
+            val v0 = b.vertex(x0, -2f, z0, nx, ny, nz, ridgeDark[0], ridgeDark[1], ridgeDark[2])
+            val v1 = b.vertex(x1, -2f, z1, nx, ny, nz, ridgeDark[0], ridgeDark[1], ridgeDark[2])
+            val v2 = b.vertex(xm, h, zm, nx, ny, nz, ridge[0], ridge[1], ridge[2])
+            b.tri(v0, v1, v2)
+        }
+        return b.build()
+    }
+
+    // ---- Bird: dark silhouette, wings in a shallow glide V. ----
+    fun buildBird(): MeshData {
+        val b = MeshBuilder()
+        val dark = floatArrayOf(0.10f, 0.09f, 0.10f)
+        b.box(0f, 0f, 0f, 0.14f, 0.10f, 0.5f, dark) // body, forward +Z
+        b.sphere(0f, 0.03f, 0.3f, 0.07f, 0.07f, 0.07f, dark, 5, 6) // head
+        b.box(0f, -0.02f, -0.32f, 0.16f, 0.03f, 0.22f, dark) // tail
+        b.box(-0.42f, 0.10f, 0f, 0.72f, 0.03f, 0.24f, dark, rotZ = 0.30f) // left wing
+        b.box(0.42f, 0.10f, 0f, 0.72f, 0.03f, 0.24f, dark, rotZ = -0.30f) // right wing
+        return b.build()
+    }
+
+    // ---- Butterfly: two flat wings + tiny body. ----
+    fun buildButterfly(): MeshData {
+        val b = MeshBuilder()
+        val wing = floatArrayOf(0.95f, 0.55f, 0.15f)
+        val wing2 = floatArrayOf(0.85f, 0.35f, 0.65f)
+        val up = floatArrayOf(0f, 1f, 0f)
+        // Left wing (orange) and right wing (purple), horizontal quads.
+        b.face(floatArrayOf(-0.16f, 0f, -0.07f), floatArrayOf(-0.01f, 0f, -0.07f),
+            floatArrayOf(-0.01f, 0f, 0.07f), floatArrayOf(-0.16f, 0f, 0.07f), up, wing)
+        b.face(floatArrayOf(0.01f, 0f, -0.07f), floatArrayOf(0.16f, 0f, -0.07f),
+            floatArrayOf(0.16f, 0f, 0.07f), floatArrayOf(0.01f, 0f, 0.07f), up, wing2)
+        b.box(0f, 0f, 0f, 0.03f, 0.03f, 0.16f, floatArrayOf(0.12f, 0.10f, 0.08f))
+        return b.build()
+    }
+
+    // ---- Deer: low-poly, [antlers] on the stag only. ----
+    fun buildDeer(antlers: Boolean): MeshData {
+        val b = MeshBuilder()
+        val coat = floatArrayOf(0.45f, 0.30f, 0.18f)
+        val coatDark = floatArrayOf(0.32f, 0.21f, 0.12f)
+        b.box(0f, 1.05f, 0f, 0.5f, 0.55f, 1.15f, coat) // body
+        b.box(0f, 1.5f, 0.55f, 0.22f, 0.6f, 0.24f, coat, rotZ = -0.45f) // neck
+        b.box(0f, 1.85f, 0.8f, 0.2f, 0.2f, 0.42f, coatDark) // head
+        for (sx in floatArrayOf(-0.18f, 0.18f)) {
+            for (sz in floatArrayOf(-0.42f, 0.42f)) {
+                b.box(sx, 0.4f, sz, 0.09f, 0.8f, 0.09f, coatDark) // legs
+            }
+        }
+        if (antlers) {
+            b.cone(-0.09f, 2.15f, 0.8f, 0.05f, 0.45f, floatArrayOf(0.55f, 0.45f, 0.30f), sides = 4)
+            b.cone(0.09f, 2.15f, 0.8f, 0.05f, 0.45f, floatArrayOf(0.55f, 0.45f, 0.30f), sides = 4)
+        }
         return b.build()
     }
 
@@ -275,7 +353,7 @@ object Scene {
         var guard = 0
         while (list.size < max && guard++ < max * 40) {
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 14f + rnd.nextFloat() * 41f
+            val r = 14f + rnd.nextFloat() * 74f
             val x = cos(a) * r
             val z = -10f + sin(a) * r
             if (kotlin.math.abs(x) < 5f && z > -30f && z < 2f) continue // keep the clearing + horsemen field open
@@ -298,7 +376,7 @@ object Scene {
         val list = ArrayList<Placement>()
         while (list.size < max) {
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 3f + rnd.nextFloat() * 52f
+            val r = 3f + rnd.nextFloat() * 92f
             val x = cos(a) * r
             val z = -8f + sin(a) * r
             val s = 0.7f + rnd.nextFloat() * 0.9f
@@ -319,7 +397,7 @@ object Scene {
         )
         while (list.size < max) {
             val a = rnd.nextFloat() * 2f * PI.toFloat()
-            val r = 3f + rnd.nextFloat() * 47f
+            val r = 3f + rnd.nextFloat() * 85f
             val x = cos(a) * r
             val z = -8f + sin(a) * r
             val s = 0.8f + rnd.nextFloat() * 0.7f
@@ -332,14 +410,50 @@ object Scene {
         val rnd = java.util.Random(99L)
         val list = ArrayList<Placement>()
         for (i in 0 until max) {
-            val x = -55f + rnd.nextFloat() * 110f
-            val y = 24f + rnd.nextFloat() * 12f
-            val z = -55f + rnd.nextFloat() * 70f
-            val s = 4f + rnd.nextFloat() * 6f
-            list.add(Placement(x, y, z, s, floatArrayOf(1f, 1f, 1f)))
+            // First half: high layer (fast drift), rest: low layer (slow, bigger, greyer).
+            val high = i < max / 2
+            val x = -90f + rnd.nextFloat() * 180f
+            val y = if (high) 26f + rnd.nextFloat() * 14f else 17f + rnd.nextFloat() * 6f
+            val z = -90f + rnd.nextFloat() * 120f
+            val s = if (high) 4f + rnd.nextFloat() * 4f else 6f + rnd.nextFloat() * 4f
+            val t = if (high) 1f else 0.9f
+            list.add(Placement(x, y, z, s, floatArrayOf(t, t, t)))
         }
         return list
     }
+
+    // ---- Animals: flight/walk parameters (motion is computed per frame). ----
+    data class Bird(val radius: Float, val height: Float, val speed: Float, val phase: Float, val scale: Float)
+    data class Deer(val radius: Float, val speed: Float, val phase: Float, val scale: Float, val antlers: Boolean)
+
+    /** 5 birds circling high above the jungle. */
+    fun birds(): List<Bird> = listOf(
+        Bird(26f, 20f, 0.16f, 0f, 1.2f),
+        Bird(30f, 24f, 0.13f, 1.4f, 1.0f),
+        Bird(22f, 18f, 0.20f, 2.6f, 0.9f),
+        Bird(34f, 26f, 0.11f, 3.9f, 1.3f),
+        Bird(28f, 22f, 0.15f, 5.1f, 1.1f)
+    )
+
+    /** 6 butterflies fluttering over the flower field near the clearing. */
+    fun butterflySpots(): List<Placement> {
+        val rnd = java.util.Random(2024L)
+        val list = ArrayList<Placement>()
+        for (i in 0 until 6) {
+            val a = rnd.nextFloat() * 2f * PI.toFloat()
+            val r = 4f + rnd.nextFloat() * 10f
+            val x = cos(a) * r
+            val z = -6f + sin(a) * r
+            list.add(Placement(x, heightAt(x, z) + 0.9f, z, 1f, floatArrayOf(1f, 1f, 1f)))
+        }
+        return list
+    }
+
+    /** 2 deer walking a slow loop around the clearing (one stag, one doe). */
+    fun deer(): List<Deer> = listOf(
+        Deer(12f, 0.05f, 0f, 1.15f, true),
+        Deer(15f, 0.04f, 2.4f, 1.0f, false)
+    )
 
     /** The three horsemen, standing in the field. */
     fun horsemen(): List<Placement> = listOf(
