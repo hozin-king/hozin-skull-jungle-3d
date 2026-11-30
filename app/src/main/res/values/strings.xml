@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skull Jungle 3D</string>
+    <string name="play">▶ Putar</string>
+    <string name="pause">❚❚ Jeda</string>
+    <string name="fps_format">%1$d FPS</string>
+    <string name="speed_format">%.2fx</string>
+    <string name="quality_low">Rendah</string>
+    <string name="quality_med">Sedang</string>
+    <string name="quality_high">Tinggi</string>
+    <string name="splash_subtitle">Hutan purba • Patung tengkorak raksasa • Tiga penunggang kuda</string>
+    <string name="splash_tap">Ketuk untuk memulai</string>
+</resources>
